@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
+import pydeck as pdk
 import streamlit as st
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +31,14 @@ from ingestion.opensky_client import (  # noqa: E402
 PROCESSED_PATH = PROJECT_ROOT / "data" / "processed" / "aircraft.parquet"
 TRACK_GAP_MINUTES = 30
 TRACK_GAP_SECONDS = TRACK_GAP_MINUTES * 60
+# st.map sizes zoom for one 256px tile. On a wide page that view reaches
+# Fort Myers and Naples even though every saved position is in Palm Beach
+# County. This camera stays on the monitored box.
+MAP_CENTER_LATITUDE = 26.7
+MAP_CENTER_LONGITUDE = -80.2
+MAP_ZOOM = 9.5
+MARKER_COLOR = [11, 58, 130, 230]
+MARKER_OUTLINE = [255, 255, 255, 255]
 
 CHANGE_COLUMNS = (
     "altitude_change_ft",
@@ -235,6 +245,112 @@ def missing_coordinate_count(frame: pd.DataFrame) -> int | None:
     return int((~usable).sum())
 
 
+def map_marker_frame(positions: pd.DataFrame) -> pd.DataFrame:
+    """Build hover fields for real, validated positions.
+
+    The frame contains only rows that already have a usable latitude and
+    longitude. It does not add a point at the map center.
+    """
+
+    columns = ["latitude", "longitude", "callsign", "icao24", "altitude", "ground_speed"]
+    if positions.empty:
+        return pd.DataFrame(columns=columns)
+
+    markers: list[dict[str, object]] = []
+    for row in positions.to_dict(orient="records"):
+        latitude = pd.to_numeric(row.get("latitude"), errors="coerce")
+        longitude = pd.to_numeric(row.get("longitude"), errors="coerce")
+        if pd.isna(latitude) or pd.isna(longitude):
+            continue
+        if not (-90 <= float(latitude) <= 90 and -180 <= float(longitude) <= 180):
+            continue
+        callsign = _clean_text(row.get("callsign")) or "no callsign"
+        icao24 = _clean_text(row.get("icao24")) or "unavailable"
+        markers.append(
+            {
+                "latitude": float(latitude),
+                "longitude": float(longitude),
+                "callsign": callsign,
+                "icao24": icao24,
+                "altitude": _measurement_text(
+                    row,
+                    (("altitude_ft", "ft"), ("baro_altitude", "m")),
+                ),
+                "ground_speed": _measurement_text(
+                    row,
+                    (("speed_knots", "knots"), ("velocity", "m/s")),
+                ),
+            }
+        )
+    return pd.DataFrame(markers, columns=columns)
+
+
+def saved_position_deck(markers: pd.DataFrame, box: object | None = None) -> pdk.Deck:
+    """Map of saved positions, with the camera fixed on Palm Beach County."""
+
+    layers: list[pdk.Layer] = []
+    if box is not None:
+        layers.append(
+            pdk.Layer(
+                "PolygonLayer",
+                data=[
+                    {
+                        "coordinates": [
+                            [box.lomin, box.lamin],
+                            [box.lomax, box.lamin],
+                            [box.lomax, box.lamax],
+                            [box.lomin, box.lamax],
+                        ]
+                    }
+                ],
+                get_polygon="coordinates",
+                get_fill_color=[11, 58, 130, 28],
+                get_line_color=[11, 58, 130, 200],
+                stroked=True,
+                filled=True,
+                line_width_min_pixels=2,
+                pickable=False,
+            )
+        )
+    layers.append(
+        pdk.Layer(
+            "ScatterplotLayer",
+            data=markers,
+            get_position="[longitude, latitude]",
+            get_fill_color=MARKER_COLOR,
+            get_line_color=MARKER_OUTLINE,
+            stroked=True,
+            filled=True,
+            line_width_min_pixels=1,
+            get_radius=180,
+            radius_min_pixels=8,
+            radius_max_pixels=16,
+            pickable=True,
+        )
+    )
+    return pdk.Deck(
+        layers=layers,
+        initial_view_state=pdk.ViewState(
+            latitude=MAP_CENTER_LATITUDE,
+            longitude=MAP_CENTER_LONGITUDE,
+            zoom=MAP_ZOOM,
+            pitch=0,
+            bearing=0,
+        ),
+        map_provider="carto",
+        map_style="light",
+        tooltip={
+            "html": (
+                "<b>{callsign}</b><br/>"
+                "ICAO24: {icao24}<br/>"
+                "Altitude: {altitude}<br/>"
+                "Ground speed: {ground_speed}"
+            ),
+            "style": {"backgroundColor": "#ffffff", "color": "#10233f"},
+        },
+    )
+
+
 def aircraft_choices(frame: pd.DataFrame) -> list[tuple[str, str]]:
     """Build dropdown labels of ``callsign (icao24)`` for each aircraft."""
 
@@ -312,6 +428,162 @@ def present_change_columns(frame: pd.DataFrame) -> list[str]:
     """Return change columns that this file actually contains."""
 
     return [column for column in CHANGE_COLUMNS if column in frame.columns]
+
+
+def padded_domain(values: pd.Series, minimum_pad: float) -> tuple[float, float]:
+    """Return an axis range that shows the variation instead of starting at zero."""
+
+    numeric = pd.to_numeric(values, errors="coerce").dropna()
+    if numeric.empty:
+        return 0.0, 1.0
+    low = float(numeric.min())
+    high = float(numeric.max())
+    pad = max((high - low) * 0.12, minimum_pad)
+    return low - pad, high + pad
+
+
+def value_pad(label: str) -> float:
+    """Choose a small axis pad in the units named by the chart label."""
+
+    lowered = label.casefold()
+    if "knot" in lowered or "m/s" in lowered:
+        return 5.0
+    if "(m)" in lowered:
+        return 30.0
+    return 100.0
+
+
+def time_domain(times: pd.Series) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Pad a UTC time axis enough to show the first and last points."""
+
+    stamps = _timestamps(times).dropna()
+    start = pd.Timestamp(stamps.min())
+    end = pd.Timestamp(stamps.max())
+    span = end - start
+    pad = max(span * 0.08, pd.Timedelta(seconds=20))
+    return start - pad, end + pad
+
+
+def time_axis_format(start: pd.Timestamp, end: pd.Timestamp) -> str:
+    """Pick a UTC tick format that stays readable for the span being shown."""
+
+    span = end - start
+    if span <= pd.Timedelta(hours=2):
+        return "%H:%M:%S"
+    if span <= pd.Timedelta(days=2):
+        return "%m-%d %H:%M"
+    return "%Y-%m-%d"
+
+
+def history_chart(series: pd.DataFrame, label: str) -> alt.Chart:
+    """Line chart with a point at each saved observation and UTC tooltips.
+
+    ``series`` is one segment from ``time_series_frame``. A single-row series
+    is not charted by the page; the caller shows the value instead.
+    """
+
+    plot = series.copy()
+    plot["time_utc"] = plot["time"].map(format_timestamp)
+    y_min, y_max = padded_domain(plot["value"], value_pad(label))
+    x_min, x_max = time_domain(plot["time"])
+    return (
+        alt.Chart(plot)
+        .mark_line(
+            point={"size": 80, "filled": True, "color": "#0B3A82"},
+            color="#0B3A82",
+            strokeWidth=2,
+        )
+        .encode(
+            x=alt.X(
+                "time:T",
+                title="Time (UTC)",
+                scale=alt.Scale(
+                    type="utc",
+                    domain=[x_min.isoformat(), x_max.isoformat()],
+                    nice=False,
+                ),
+                axis=alt.Axis(format=time_axis_format(x_min, x_max), labelAngle=-30),
+            ),
+            y=alt.Y(
+                "value:Q",
+                title=label,
+                scale=alt.Scale(domain=[y_min, y_max], zero=False, nice=False),
+            ),
+            detail="segment:N",
+            tooltip=[
+                alt.Tooltip("time_utc:N", title="Time (UTC)"),
+                alt.Tooltip("value:Q", title=label, format=",.1f"),
+            ],
+        )
+        .properties(height=320)
+    )
+
+
+def net_numeric_change(history: pd.DataFrame, column: str) -> float | None:
+    """Difference from the first saved numeric value to the latest."""
+
+    if history.empty or column not in history.columns:
+        return None
+    working = history
+    column_time = time_column(history)
+    if column_time is not None:
+        working = history.assign(_skysafe_sort_time=_timestamps(history[column_time]))
+        working = working.sort_values("_skysafe_sort_time", kind="mergesort")
+    values = pd.to_numeric(working[column], errors="coerce").dropna()
+    if len(values) < 2:
+        return None
+    return float(values.iloc[-1] - values.iloc[0])
+
+
+def saved_change_table(history: pd.DataFrame) -> pd.DataFrame:
+    """Format step changes so a missing value explains itself.
+
+    The first observation has no previous point. Calculated vertical rate is
+    left unset when the gap is outside 0 to 60 seconds; the altitude change
+    for that step is still shown.
+    """
+
+    columns = present_change_columns(history)
+    timestamp = time_column(history)
+    rows: list[dict[str, object]] = []
+    gaps = (
+        pd.to_numeric(history["time_delta_seconds"], errors="coerce")
+        if "time_delta_seconds" in history.columns
+        else pd.Series(pd.NA, index=history.index)
+    )
+    for index, row in history.iterrows():
+        record: dict[str, object] = {}
+        if timestamp is not None:
+            record[COLUMN_LABELS.get(timestamp, timestamp)] = format_timestamp(row.get(timestamp))
+        if "time_delta_seconds" in history.columns:
+            gap = gaps.loc[index]
+            record["Gap (seconds)"] = "no previous observation" if pd.isna(gap) else f"{float(gap):,.1f}"
+        if "altitude_change_ft" in columns:
+            record["Altitude change (ft)"] = _format_saved_change(
+                row.get("altitude_change_ft"),
+                gaps.loc[index],
+                _has_measurement(row, ("altitude_ft", "baro_altitude")),
+                rate=False,
+                missing_label="altitude unavailable",
+            )
+        if "speed_change_knots" in columns:
+            record["Speed change (knots)"] = _format_saved_change(
+                row.get("speed_change_knots"),
+                gaps.loc[index],
+                _has_measurement(row, ("speed_knots", "velocity")),
+                rate=False,
+                missing_label="ground speed unavailable",
+            )
+        if "calculated_vertical_rate_fpm" in columns:
+            record["Calculated vertical rate (ft/min)"] = _format_saved_change(
+                row.get("calculated_vertical_rate_fpm"),
+                gaps.loc[index],
+                _has_measurement(row, ("altitude_ft", "baro_altitude")),
+                rate=True,
+                missing_label="altitude unavailable",
+            )
+        rows.append(record)
+    return pd.DataFrame(rows)
 
 
 def time_column(frame: pd.DataFrame) -> str | None:
@@ -419,13 +691,13 @@ def main() -> None:
     elif config is not None:
         _show_bounding_box(config)
 
-    _show_processed_dashboard()
+    _show_processed_dashboard(config)
 
     with st.expander("Latest raw OpenSky snapshot"):
         _show_raw_snapshot(config, config_error)
 
 
-def _show_processed_dashboard() -> None:
+def _show_processed_dashboard(config: OpenSkyConfig | None) -> None:
     st.subheader("Processed observations")
     result = load_processed_aircraft(PROCESSED_PATH)
     if result.problem:
@@ -452,15 +724,17 @@ def _show_processed_dashboard() -> None:
     if result.frame.empty:
         return
 
-    _show_map(result.frame)
+    _show_map(result.frame, config)
     _show_aircraft_history(result.frame, now)
 
 
-def _show_map(frame: pd.DataFrame) -> None:
+def _show_map(frame: pd.DataFrame, config: OpenSkyConfig | None) -> None:
     st.subheader("Latest known positions")
     st.caption(
         "Each marker is the newest saved position for that aircraft. "
-        "The map is not real-time tracking, and positions are not connected into a flight path."
+        f"The view is centered on Palm Beach County at latitude {MAP_CENTER_LATITUDE}, "
+        f"longitude {MAP_CENTER_LONGITUDE}. "
+        "This is not real-time tracking, and positions are not connected into a flight path."
     )
     if "latitude" not in frame.columns or "longitude" not in frame.columns:
         st.warning("This file has no latitude and longitude columns, so there is no map.")
@@ -471,11 +745,7 @@ def _show_map(frame: pd.DataFrame) -> None:
     if positions.empty:
         st.warning("No observations have usable latitude and longitude.")
     else:
-        st.map(
-            positions.loc[:, ["latitude", "longitude"]],
-            latitude="latitude",
-            longitude="longitude",
-        )
+        _render_saved_map(positions, None if config is None else config.bounding_box)
         table_columns = [column for column in LATEST_TABLE_COLUMNS if column in positions.columns]
         st.dataframe(
             _display_table(positions, table_columns),
@@ -515,10 +785,12 @@ def _show_aircraft_history(frame: pd.DataFrame, now: datetime) -> None:
 
     newest = history.iloc[-1]
     observed = latest_timestamp(history)
-    st.write(
-        f"{len(history)} saved observations for {selected_label}. "
-        f"Latest observation: {format_timestamp(observed)} "
-        f"({format_age(observed, now)} before this page loaded)."
+    count_column, latest_column = st.columns(2)
+    count_column.metric("Saved observations", f"{len(history)}")
+    latest_column.metric("Latest observation", format_timestamp(observed))
+    st.caption(
+        f"{selected_label} was last saved {format_age(observed, now)} before this page loaded. "
+        "The count is the number of saved rows for this aircraft."
     )
     _write_latest_values(newest)
     age_note = _position_age_text(newest)
@@ -553,6 +825,9 @@ def _render_time_series(history: pd.DataFrame, column: str, label: str) -> None:
     if series.empty:
         st.info(f"No {label.lower()} values are available for this aircraft.")
         return
+    net_change = net_numeric_change(history, column)
+    if net_change is not None:
+        st.caption(f"From the first saved value to the latest: {net_change:,.1f}.")
     if len(series) == 1:
         row = series.iloc[0]
         st.write(f"{row['value']:,.1f} at {format_timestamp(row['time'])}.")
@@ -566,13 +841,7 @@ def _render_time_series(history: pd.DataFrame, column: str, label: str) -> None:
                 f"The gap is longer than {TRACK_GAP_MINUTES} minutes."
             )
         if len(part) >= 2:
-            st.line_chart(
-                part[["time", "value"]],
-                x="time",
-                y="value",
-                x_label="Time (UTC)",
-                y_label=label,
-            )
+            st.altair_chart(history_chart(part, label), width="stretch")
         else:
             row = part.iloc[0]
             st.write(f"{row['value']:,.1f} at {format_timestamp(row['time'])}.")
@@ -589,23 +858,13 @@ def _show_changes(history: pd.DataFrame) -> None:
         return
 
     st.caption(
-        "Blank cells are missing values. The first observation has no previous point. "
-        "Calculated vertical rate is stored only when the gap is greater than 0 seconds "
-        "and at most 60 seconds. These columns describe the saved track. "
-        "They are not a safety judgment."
+        "The first observation has no previous point. "
+        "Altitude change and speed change are the difference from the previous saved position. "
+        "Calculated vertical rate is stored only when that gap is greater than 0 seconds "
+        "and at most 60 seconds. A missing vertical rate does not remove the altitude change. "
+        "These columns describe the saved track. They are not a safety judgment."
     )
-    display_columns: list[str] = []
-    timestamp = time_column(history)
-    if timestamp is not None:
-        display_columns.append(timestamp)
-    if "time_delta_seconds" in history.columns:
-        display_columns.append("time_delta_seconds")
-    display_columns.extend(columns)
-    st.dataframe(
-        _display_table(history, display_columns),
-        width="stretch",
-        hide_index=True,
-    )
+    st.dataframe(saved_change_table(history), width="stretch", hide_index=True)
 
 
 def _show_bounding_box(config: OpenSkyConfig) -> None:
@@ -656,10 +915,11 @@ def _show_raw_snapshot(config: OpenSkyConfig | None, config_error: str | None) -
 
     columns = [column for column in RAW_DISPLAY_COLUMNS if column in frame.columns]
     st.dataframe(frame[columns], width="stretch", hide_index=True)
-    positions = frame.dropna(subset=["latitude", "longitude"])
+    positions = latest_known_positions(frame)
     if not positions.empty:
         st.markdown("**Positions in the raw snapshot**")
-        st.map(positions, latitude="latitude", longitude="longitude")
+        st.caption("These are saved coordinates from that file, shown on the same Palm Beach County view.")
+        _render_saved_map(positions, config.bounding_box)
 
 
 def _load_config() -> tuple[OpenSkyConfig | None, str | None]:
@@ -711,6 +971,56 @@ def _position_age_text(row: pd.Series) -> str | None:
         f"When this observation was saved, the position report was {shown} seconds "
         "older than the observation. That age is inside the snapshot, not a live feed."
     )
+
+
+def _render_saved_map(positions: pd.DataFrame, box: object | None) -> None:
+    markers = map_marker_frame(positions)
+    if markers.empty:
+        st.warning("No observations have usable latitude and longitude.")
+        return
+    if box is not None:
+        st.caption("The outline is the monitored bounding box. Markers are saved aircraft positions.")
+    st.pydeck_chart(saved_position_deck(markers, box), height=520, width="stretch")
+
+
+def _measurement_text(row: dict[str, object], fields: tuple[tuple[str, str], ...]) -> str:
+    for column, unit in fields:
+        if column not in row:
+            continue
+        value = pd.to_numeric(row.get(column), errors="coerce")
+        if pd.notna(value):
+            return f"{float(value):,.1f} {unit}"
+    return "unavailable"
+
+
+def _has_measurement(row: pd.Series, columns: tuple[str, ...]) -> bool:
+    for column in columns:
+        if column not in row.index:
+            continue
+        if pd.notna(pd.to_numeric(row.get(column), errors="coerce")):
+            return True
+    return False
+
+
+def _format_saved_change(
+    value: object,
+    gap_seconds: object,
+    measurement_present: bool,
+    *,
+    rate: bool,
+    missing_label: str,
+) -> str:
+    numeric = pd.to_numeric(value, errors="coerce")
+    if pd.notna(numeric):
+        return f"{float(numeric):,.1f}"
+    gap = pd.to_numeric(gap_seconds, errors="coerce")
+    if pd.isna(gap):
+        return "no previous observation"
+    if not measurement_present:
+        return missing_label
+    if rate and not (float(gap) > 0 and float(gap) <= 60):
+        return "gap outside 0 to 60 seconds"
+    return "unavailable"
 
 
 def _format_number(value: object) -> str:

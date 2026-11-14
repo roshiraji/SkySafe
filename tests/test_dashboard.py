@@ -14,17 +14,26 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from dashboard.app import (  # noqa: E402
+    MAP_CENTER_LATITUDE,
+    MAP_CENTER_LONGITUDE,
+    MAP_ZOOM,
     PROCESSED_PATH,
     TRACK_GAP_SECONDS,
     aircraft_choices,
     aircraft_history,
     format_age,
     format_timestamp,
+    history_chart,
     latest_known_positions,
     load_processed_aircraft,
+    map_marker_frame,
     missing_coordinate_count,
+    net_numeric_change,
     observation_summary,
+    padded_domain,
     present_change_columns,
+    saved_change_table,
+    saved_position_deck,
     status_message,
     time_series_frame,
 )
@@ -250,6 +259,109 @@ def test_change_columns_are_reported_only_when_present() -> None:
 
     assert present_change_columns(frame) == ["altitude_change_ft", "speed_change_knots"]
     assert present_change_columns(pd.DataFrame({"icao24": ["aaa111"]})) == []
+
+
+def test_map_stays_on_palm_beach_and_does_not_invent_positions() -> None:
+    positions = pd.DataFrame(
+        {
+            "icao24": ["adea26", "bad", "n123"],
+            "callsign": ["AAL2205", "NOPE", None],
+            "latitude": [26.6241, 95.0, 26.7],
+            "longitude": [-80.1154, -80.2, -80.2],
+            "altitude_ft": [16075.0, 1000.0, None],
+            "speed_knots": [354.1, 100.0, 90.0],
+        }
+    )
+
+    markers = map_marker_frame(positions)
+    deck = saved_position_deck(markers)
+
+    assert markers["icao24"].tolist() == ["adea26", "n123"]
+    assert MAP_CENTER_LATITUDE == 26.7
+    assert MAP_CENTER_LONGITUDE == -80.2
+    assert deck.initial_view_state.latitude == MAP_CENTER_LATITUDE
+    assert deck.initial_view_state.longitude == MAP_CENTER_LONGITUDE
+    assert deck.initial_view_state.zoom == MAP_ZOOM
+    assert markers.loc[0, "callsign"] == "AAL2205"
+    assert markers.loc[0, "altitude"] == "16,075.0 ft"
+    assert markers.loc[0, "ground_speed"] == "354.1 knots"
+    assert markers.loc[1, "callsign"] == "no callsign"
+    assert markers.loc[1, "altitude"] == "unavailable"
+    assert not ((markers["latitude"] == MAP_CENTER_LATITUDE) & (markers["longitude"] == MAP_CENTER_LONGITUDE) & (markers["icao24"] == "center")).any()
+
+
+def test_history_chart_marks_points_and_avoids_a_zero_baseline() -> None:
+    series = pd.DataFrame(
+        {
+            "time": pd.to_datetime(
+                ["2026-11-13T01:22:14Z", "2026-11-13T01:24:07Z"],
+                utc=True,
+            ),
+            "value": [18500.0, 16075.0],
+            "segment": ["Segment 1", "Segment 1"],
+        }
+    )
+
+    low, high = padded_domain(series["value"], minimum_pad=100)
+    chart = history_chart(series, "Altitude (ft)")
+    spec = chart.to_dict()
+
+    assert low > 15000
+    assert high < 20000
+    assert spec["mark"]["type"] == "line"
+    assert spec["mark"]["point"]
+    assert spec["encoding"]["y"]["scale"]["zero"] is False
+    assert spec["encoding"]["y"]["scale"]["domain"][0] > 10000
+    assert spec["encoding"]["x"]["scale"]["type"] == "utc"
+    tooltip_fields = {item["field"] for item in spec["encoding"]["tooltip"]}
+    assert "time_utc" in tooltip_fields
+    assert net_numeric_change(
+        pd.DataFrame({"observed_at": series["time"], "altitude_ft": series["value"]}),
+        "altitude_ft",
+    ) == pytest.approx(-2425.0)
+
+
+def test_change_table_keeps_altitude_change_when_vertical_rate_is_blank() -> None:
+    history = pd.DataFrame(
+        {
+            "observed_at": pd.to_datetime(
+                [
+                    "2026-11-13T01:22:14Z",
+                    "2026-11-13T01:22:28Z",
+                    "2026-11-13T01:23:47Z",
+                ],
+                utc=True,
+            ),
+            "altitude_ft": [18500.0, 18200.0, 16500.0],
+            "time_delta_seconds": [None, 13.0, 78.0],
+            "altitude_change_ft": [None, -300.0, -1650.0],
+            "speed_change_knots": [None, -0.3, -23.9],
+            "calculated_vertical_rate_fpm": [None, -1384.6, None],
+        }
+    )
+
+    table = saved_change_table(history)
+
+    assert table.loc[0, "Altitude change (ft)"] == "no previous observation"
+    assert table.loc[1, "Altitude change (ft)"] == "-300.0"
+    assert table.loc[2, "Altitude change (ft)"] == "-1,650.0"
+    assert table.loc[2, "Calculated vertical rate (ft/min)"] == "gap outside 0 to 60 seconds"
+    assert table.loc[1, "Calculated vertical rate (ft/min)"] == "-1,384.6"
+
+
+def test_saved_aal2205_altitude_changes_when_present() -> None:
+    result = load_processed_aircraft(PROCESSED_PATH)
+    if result.frame.empty or "icao24" not in result.frame.columns:
+        return
+    history = aircraft_history(result.frame, "adea26")
+    if len(history) < 2 or "altitude_change_ft" not in history.columns:
+        return
+
+    table = saved_change_table(history)
+    altitude = table["Altitude change (ft)"].tolist()
+
+    assert altitude[0] == "no previous observation"
+    assert any(value.startswith("-") or value[:1].isdigit() for value in altitude[1:])
 
 
 def test_status_message_distinguishes_saved_positions_from_live_tracking() -> None:

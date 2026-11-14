@@ -114,7 +114,7 @@ PYTHONPATH=src python -m processing.aircraft_processor
 
 ## Dashboard
 
-The dashboard reads `data/processed/aircraft.parquet`. It shows how many aircraft and observations were saved, the age of the newest observation, the latest known position of each aircraft, and altitude and ground-speed history for the aircraft selected in the dropdown. Markers and charts are saved observations, not a live track. Gaps longer than 30 minutes are not drawn as one continuous flight. Anomaly detection is not implemented.
+The dashboard reads `data/processed/aircraft.parquet`. It shows how many aircraft and observations were saved, the age of the newest observation, the latest known position of each aircraft, and altitude and ground-speed history for the aircraft selected in the dropdown. The map is centered at latitude 26.7, longitude -80.2 so Palm Beach County fills the view. Markers and charts are saved observations, not a live track. Hover a marker for callsign, ICAO24, altitude, and ground speed. History charts mark each saved observation and keep a gap longer than 30 minutes from being drawn as one continuous flight. Anomaly detection is not implemented.
 
 The page does not call OpenSky. A collapsed section still shows the newest raw JSON snapshot.
 
