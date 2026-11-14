@@ -1,0 +1,9 @@
+local.settings.json
+*.ps1
+__pycache__/
+*.py[cod]
+.python_packages/
+.venv/
+venv/
+.pytest_cache/
+*.md

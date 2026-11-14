@@ -1,0 +1,7 @@
+# Python 3.10 through 3.12. Install in azure_functions/.venv, not the repository-root .venv.
+# azure-functions 1.26.0 does not support Python 3.13 or newer.
+azure-functions==1.26.0
+azure-identity==1.27.0
+azure-storage-blob==12.31.1
+requests==2.34.2
+python-dotenv==1.2.4

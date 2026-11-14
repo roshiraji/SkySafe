@@ -23,5 +23,12 @@ data/processed/*
 # Streamlit
 .streamlit/
 
+# Azure Functions local secrets and staged deployment copy
+azure_functions/local.settings.json
+azure_functions/vendor/
+azure_functions/.python_packages/
+azure_functions/__blobstorage__/
+azure_functions/__queuestorage__/
+
 # OS / editor
 .DS_Store

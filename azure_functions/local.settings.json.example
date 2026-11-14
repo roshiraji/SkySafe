@@ -1,0 +1,25 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "AzureWebJobsFeatureFlags": "EnableWorkerIndexing",
+    "OPENSKY_SCHEDULE": "0 */10 * * * *",
+    "AZURE_STORAGE_ACCOUNT_NAME": "stskysafedev",
+    "AZURE_RAW_CONTAINER": "raw-aircraft",
+    "OPENSKY_CLIENT_ID": "",
+    "OPENSKY_CLIENT_SECRET": "",
+    "OPENSKY_TIMEOUT": "15",
+    "OPENSKY_MAX_RETRIES": "2",
+    "OPENSKY_MAX_RETRY_WAIT": "5",
+    "OPENSKY_LAMIN": "26.32",
+    "OPENSKY_LOMIN": "-80.89",
+    "OPENSKY_LAMAX": "26.99",
+    "OPENSKY_LOMAX": "-80.03"
+  },
+  "languageWorkers": {
+    "python": {
+      "defaultExecutablePath": ".venv\\Scripts\\python.exe"
+    }
+  }
+}

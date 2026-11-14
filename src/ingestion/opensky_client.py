@@ -377,19 +377,11 @@ class OpenSkyClient:
     ) -> Path:
         """Write the unmodified API payload to a timestamped JSON file."""
         moment = retrieved_at or self._clock()
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
-        else:
-            moment = moment.astimezone(timezone.utc)
-
-        filename = moment.strftime("states_%Y%m%dT%H%M%S%fZ.json")
+        filename = snapshot_filename(moment)
         destination = self.config.raw_dir / filename
         destination.parent.mkdir(parents=True, exist_ok=True)
         # Keep the API document as-is. The timestamp lives in the filename.
-        destination.write_text(
-            json.dumps(payload, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        destination.write_text(serialize_raw_payload(payload), encoding="utf-8")
         logger.info("Saved raw OpenSky response to %s", destination)
         return destination
 
@@ -475,6 +467,20 @@ class OpenSkyClient:
                 raise OpenSkyAPIError(message, status_code=response.status_code)
 
             return response
+
+
+def snapshot_filename(moment: datetime) -> str:
+    """UTC filename shared by local files and Azure Blob snapshots."""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    else:
+        moment = moment.astimezone(timezone.utc)
+    return moment.strftime("states_%Y%m%dT%H%M%S%fZ.json")
+
+
+def serialize_raw_payload(payload: dict[str, Any]) -> str:
+    """JSON text of an OpenSky response, without dropping or renaming fields."""
+    return json.dumps(payload, indent=2) + "\n"
 
 
 def state_vectors_to_records(payload: dict[str, Any]) -> list[dict[str, Any]]:
