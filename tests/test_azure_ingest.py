@@ -196,7 +196,7 @@ def test_source_does_not_embed_credentials() -> None:
     for path in folder.rglob("*"):
         if not path.is_file():
             continue
-        if "vendor" in path.parts or "__pycache__" in path.parts:
+        if {"vendor", "__pycache__", ".venv", "venv", ".python_packages"} & set(path.parts):
             continue
         if path.suffix.lower() not in {".py", ".json", ".ps1", ".example", ".txt"}:
             if path.name != "local.settings.json.example":

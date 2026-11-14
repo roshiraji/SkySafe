@@ -8,6 +8,7 @@ or predict outcomes.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -19,8 +20,11 @@ import pydeck as pdk
 import streamlit as st
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
+from dashboard import azure_data  # noqa: E402
 from ingestion.opensky_client import (  # noqa: E402
     OpenSkyConfig,
     OpenSkyConfigError,
@@ -29,6 +33,9 @@ from ingestion.opensky_client import (  # noqa: E402
 )
 
 PROCESSED_PATH = PROJECT_ROOT / "data" / "processed" / "aircraft.parquet"
+LOCAL_SOURCE = "Local Parquet"
+AZURE_SOURCE = "Azure Blob Storage"
+DATA_CACHE_TTL = "5m"
 TRACK_GAP_MINUTES = 30
 TRACK_GAP_SECONDS = TRACK_GAP_MINUTES * 60
 # st.map sizes zoom for one 256px tile. On a wide page that view reaches
@@ -676,13 +683,130 @@ def format_age(latest: object, now: datetime) -> str:
     return f"{days} {day_unit} {hours} {hour_unit}"
 
 
+def default_data_source() -> str:
+    """Use local Parquet unless SKYSAFE_DATA_SOURCE explicitly asks for Azure."""
+
+    choice = os.getenv("SKYSAFE_DATA_SOURCE", "local").strip().lower()
+    if choice in {"azure", "azure blob storage", "blob"}:
+        return AZURE_SOURCE
+    return LOCAL_SOURCE
+
+
+def invalidate_processed_caches() -> None:
+    """Drop only the processed-table caches. Other Streamlit caches stay."""
+
+    cached_local_aircraft.clear()
+    cached_azure_aircraft.clear()
+
+
+@st.cache_data(ttl=DATA_CACHE_TTL)
+def cached_local_aircraft(path_text: str, modified_ns: int) -> dict[str, object]:
+    """Read the local Parquet file. ``modified_ns`` keeps a rewritten file fresh."""
+
+    del modified_ns
+    result = load_processed_aircraft(Path(path_text))
+    updated = None
+    path = Path(path_text)
+    if path.is_file():
+        updated = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    return {
+        "frame": result.frame,
+        "problem": result.problem,
+        "notice": result.notice,
+        "loaded_at": datetime.now(timezone.utc),
+        "updated_at": updated,
+        "account_name": None,
+        "container_name": None,
+        "blob_name": None,
+    }
+
+
+@st.cache_data(ttl=DATA_CACHE_TTL)
+def cached_azure_aircraft(account_name: str, container_name: str) -> dict[str, object]:
+    """Download the processed blob. Failures stay on Azure and do not read the local file."""
+
+    loaded_at = datetime.now(timezone.utc)
+    try:
+        content, updated = azure_data.download_aircraft_parquet(
+            account_name=account_name,
+            container_name=container_name,
+        )
+        frame = prepare_frame(azure_data.read_parquet_bytes(content))
+    except azure_data.AzureDataError as exc:
+        return {
+            "frame": pd.DataFrame(),
+            "problem": exc.message,
+            "notice": None,
+            "loaded_at": loaded_at,
+            "updated_at": None,
+            "account_name": account_name,
+            "container_name": container_name,
+            "blob_name": azure_data.PROCESSED_BLOB_NAME,
+        }
+    notice = None
+    if frame.empty:
+        notice = "aircraft.parquet contains no observations."
+    return {
+        "frame": frame,
+        "problem": None,
+        "notice": notice,
+        "loaded_at": loaded_at,
+        "updated_at": updated,
+        "account_name": account_name,
+        "container_name": container_name,
+        "blob_name": azure_data.PROCESSED_BLOB_NAME,
+    }
+
+
+def load_selected_source(source: str) -> dict[str, object]:
+    """Load the sidebar's source and copy the cached frame before display."""
+
+    if source == AZURE_SOURCE:
+        account, container = azure_data.storage_settings()
+        payload = dict(cached_azure_aircraft(account, container))
+    else:
+        modified_ns = PROCESSED_PATH.stat().st_mtime_ns if PROCESSED_PATH.is_file() else 0
+        payload = dict(cached_local_aircraft(str(PROCESSED_PATH), modified_ns))
+        payload["source"] = LOCAL_SOURCE
+        return _copy_frame(payload)
+    payload["source"] = AZURE_SOURCE
+    return _copy_frame(payload)
+
+
+def _copy_frame(payload: dict[str, object]) -> dict[str, object]:
+    frame = payload.get("frame")
+    if isinstance(frame, pd.DataFrame):
+        payload["frame"] = frame.copy()
+    return payload
+
+
+def _select_data_source() -> str:
+    options = [LOCAL_SOURCE, AZURE_SOURCE]
+    default = default_data_source()
+    source = st.sidebar.radio(
+        "Data Source",
+        options,
+        index=options.index(default),
+        key="skysafe_data_source",
+    )
+    st.sidebar.caption(f"Selected source: {source}")
+    if st.sidebar.button("Refresh Data", key="refresh_processed_data"):
+        invalidate_processed_caches()
+    return source
+
+
 def main() -> None:
     st.set_page_config(page_title="SkySafe", layout="wide")
+    source = _select_data_source()
+    loaded = load_selected_source(source)
+    _show_source_details(loaded)
+
     st.title("SkySafe")
     st.caption(
         "Saved OpenSky observations for Palm Beach County. "
-        "This page reads data/processed/aircraft.parquet and shows latest known positions. "
-        "It is not a live track. Anomaly detection is not implemented."
+        "The sidebar chooses a local Parquet file or the processed blob in Azure. "
+        "Markers and charts are stored observations, not a live track. "
+        "Anomaly detection is not implemented."
     )
 
     config, config_error = _load_config()
@@ -691,41 +815,65 @@ def main() -> None:
     elif config is not None:
         _show_bounding_box(config)
 
-    _show_processed_dashboard(config)
+    _show_processed_dashboard(config, loaded)
 
     with st.expander("Latest raw OpenSky snapshot"):
         _show_raw_snapshot(config, config_error)
 
 
-def _show_processed_dashboard(config: OpenSkyConfig | None) -> None:
+def _show_source_details(loaded: dict[str, object]) -> None:
+    source = str(loaded.get("source") or LOCAL_SOURCE)
+    if source == AZURE_SOURCE:
+        st.sidebar.markdown("**Azure Blob Storage**")
+        st.sidebar.write(f"Storage account: {loaded.get('account_name')}")
+        st.sidebar.write(f"Container: {loaded.get('container_name')}")
+        st.sidebar.write(f"Blob: {loaded.get('blob_name')}")
+    else:
+        st.sidebar.markdown("**Local Parquet**")
+        st.sidebar.write(f"File: {PROCESSED_PATH.relative_to(PROJECT_ROOT)}")
+    st.sidebar.write(f"Data updated: {format_timestamp(loaded.get('updated_at'))}")
+    st.sidebar.write(f"Dashboard loaded: {format_timestamp(loaded.get('loaded_at'))}")
+
+
+def _show_processed_dashboard(config: OpenSkyConfig | None, loaded: dict[str, object]) -> None:
     st.subheader("Processed observations")
-    result = load_processed_aircraft(PROCESSED_PATH)
-    if result.problem:
-        st.error(result.problem)
+    frame = loaded.get("frame")
+    if not isinstance(frame, pd.DataFrame):
+        frame = pd.DataFrame()
+    problem = loaded.get("problem")
+    notice = loaded.get("notice")
+    if isinstance(problem, str) and problem:
+        st.error(problem)
         st.info("The summary, map, and aircraft history need a readable Parquet file.")
         return
 
     now = datetime.now(timezone.utc)
-    summary = observation_summary(result.frame)
+    summary = observation_summary(frame)
     unique, observations, latest = st.columns(3)
     unique.metric("Unique aircraft (ICAO24)", f"{summary['unique_aircraft']}")
     observations.metric("Observations", f"{summary['observations']}")
     latest.metric("Latest observation", format_timestamp(summary["latest"]))
     st.info(status_message(summary["latest"], now))
+    source_name = str(loaded.get("source") or LOCAL_SOURCE)
     st.caption(
-        "Reload the page after a new Parquet file is written. "
-        "This page does not refresh itself and does not follow aircraft live."
+        f"Source: {source_name}. "
+        f"Data updated: {format_timestamp(loaded.get('updated_at'))}. "
+        f"Dashboard loaded this copy: {format_timestamp(loaded.get('loaded_at'))}. "
+        "Refresh Data reloads the selected source. This page does not follow aircraft live."
     )
 
-    if not summary["has_icao24"] and not result.frame.empty:
+    st.sidebar.write(f"Observations loaded: {summary['observations']}")
+    st.sidebar.write(f"Unique aircraft: {summary['unique_aircraft']}")
+
+    if not summary["has_icao24"] and not frame.empty:
         st.warning("This file has no ICAO24 column, so aircraft cannot be counted or selected.")
-    if result.notice:
-        st.info(result.notice)
-    if result.frame.empty:
+    if isinstance(notice, str) and notice:
+        st.info(notice)
+    if frame.empty:
         return
 
-    _show_map(result.frame, config)
-    _show_aircraft_history(result.frame, now)
+    _show_map(frame, config)
+    _show_aircraft_history(frame, now)
 
 
 def _show_map(frame: pd.DataFrame, config: OpenSkyConfig | None) -> None:

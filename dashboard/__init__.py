@@ -1,0 +1,1 @@
+"""SkySafe Streamlit dashboard."""

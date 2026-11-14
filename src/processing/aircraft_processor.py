@@ -1,10 +1,25 @@
 
+import io
 import json
 from pathlib import Path
 
 import pandas as pd
 
 from ingestion.opensky_client import state_vectors_to_records
+
+# Columns that participate in unit conversion and time ordering.
+_NUMERIC_COLUMNS = (
+    "time",
+    "time_position",
+    "last_contact",
+    "longitude",
+    "latitude",
+    "baro_altitude",
+    "velocity",
+    "true_track",
+    "vertical_rate",
+    "geo_altitude",
+)
 
 
 def load_aircraft_data(raw_directory="data/raw"):
@@ -19,13 +34,13 @@ def load_aircraft_data(raw_directory="data/raw"):
         Path(raw_directory).glob("states_*.json")
     )
 
-    # Read each snapshot
+    # Read each snapshot. One bad file does not discard the others.
     for file_path in files:
-        with open(file_path, "r", encoding="utf-8") as file:
-            payload = json.load(file)
-
-        aircraft = state_vectors_to_records(payload)
-        records.extend(aircraft)
+        try:
+            payload = json.loads(file_path.read_text(encoding="utf-8"))
+            records.extend(records_from_snapshot(payload))
+        except (OSError, json.JSONDecodeError, UnicodeError, ValueError, TypeError):
+            continue
 
     # Convert records into a Pandas DataFrame
     df = pd.DataFrame(records)
@@ -79,7 +94,8 @@ def clean_aircraft_data(df):
 
     # Organize by aircraft and observation time
     df = df.sort_values(
-        by=["icao24", "observed_at"]
+        by=["icao24", "observed_at"],
+        kind="mergesort",
     )
 
     return df
@@ -94,7 +110,8 @@ def calculate_trajectory_changes(df):
 
     # Order observations by aircraft and position time
     df = df.sort_values(
-        ["icao24", "position_at"]
+        ["icao24", "position_at"],
+        kind="mergesort",
     )
 
     aircraft = df.groupby("icao24")
@@ -131,6 +148,66 @@ def calculate_trajectory_changes(df):
     return df
 
 
+def records_from_snapshot(payload):
+    """Return state-vector records from one OpenSky JSON object.
+
+    Raises ValueError when the document is not a JSON object. Individual
+    state entries that are not lists are ignored by the existing parser.
+    """
+
+    if not isinstance(payload, dict):
+        raise ValueError("OpenSky snapshot must be a JSON object.")
+    return state_vectors_to_records(payload)
+
+
+def _usable_icao24(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+def transform_aircraft_frame(df):
+    """Clean one observation table and calculate movement between positions.
+
+    Rows without an ICAO24 are dropped so missing identifiers are not grouped
+    together as one aircraft. Numeric fields that cannot be parsed become
+    missing values and do not stop the rest of the table.
+    """
+
+    if df.empty or "icao24" not in df.columns:
+        return df.iloc[0:0].copy()
+
+    working = df.copy()
+    ident = working["icao24"].map(_usable_icao24)
+    working = working.loc[ident.notna()].copy()
+    if working.empty:
+        return working
+    working["icao24"] = ident.loc[ident.notna()]
+
+    for column in _NUMERIC_COLUMNS:
+        if column in working.columns:
+            working[column] = pd.to_numeric(working[column], errors="coerce")
+
+    return calculate_trajectory_changes(clean_aircraft_data(working))
+
+
+def process_observation_records(records):
+    """Turn parsed state-vector records into the dashboard table."""
+
+    if not records:
+        return pd.DataFrame()
+    return transform_aircraft_frame(pd.DataFrame(records))
+
+
+def dataframe_to_parquet_bytes(df):
+    """Serialize a processed table with the same Parquet settings as local saves."""
+
+    buffer = io.BytesIO()
+    df.to_parquet(buffer, engine="pyarrow", index=False)
+    return buffer.getvalue()
+
+
 def save_processed_data(df, output_path="data/processed/aircraft.parquet"):
     """
     Save the cleaned DataFrame as a Parquet file.
@@ -155,17 +232,18 @@ def main():
         print("No aircraft observations found.")
         return
 
-    cleaned_df = clean_aircraft_data(df)
-
-    trajectory_df = calculate_trajectory_changes(cleaned_df)
+    trajectory_df = transform_aircraft_frame(df)
+    if trajectory_df.empty:
+        print("No aircraft observations found.")
+        return
 
     output = save_processed_data(trajectory_df)
 
-    print(f"Processed {len(cleaned_df)} observations.")
+    print(f"Processed {len(trajectory_df)} observations.")
     print(f"Saved processed data to {output}")
 
     print(
-        cleaned_df[
+        trajectory_df[
             ["icao24", "callsign", "altitude_ft", "speed_knots"]
         ].head()
     )

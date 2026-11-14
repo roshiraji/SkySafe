@@ -7,6 +7,8 @@
     "OPENSKY_SCHEDULE": "0 */10 * * * *",
     "AZURE_STORAGE_ACCOUNT_NAME": "stskysafedev",
     "AZURE_RAW_CONTAINER": "raw-aircraft",
+    "AZURE_PROCESSED_CONTAINER": "processed-aircraft",
+    "PROCESSING_SCHEDULE": "0 10 * * * *",
     "OPENSKY_CLIENT_ID": "",
     "OPENSKY_CLIENT_SECRET": "",
     "OPENSKY_TIMEOUT": "15",

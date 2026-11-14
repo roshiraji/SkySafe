@@ -1,24 +1,39 @@
-# Copy the existing OpenSky client into this folder so an Azure publish
-# includes it. Azure deploys only azure_functions/, not the repository root.
+# Copy the shared SkySafe modules into this folder so an Azure publish
+# includes them. Azure deploys only azure_functions/, not the repository root.
 $ErrorActionPreference = "Stop"
 
 $functionRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = Split-Path -Parent $functionRoot
-$source = Join-Path $repoRoot "src\ingestion"
+$sourceRoot = Join-Path $repoRoot "src"
 $destinationRoot = Join-Path $functionRoot "vendor\src"
-$destination = Join-Path $destinationRoot "ingestion"
 
-if (-not (Test-Path (Join-Path $source "opensky_client.py"))) {
-    throw "Could not find src\ingestion\opensky_client.py under $repoRoot"
+$packages = @(
+    @{ Name = "ingestion"; Files = @("opensky_client.py", "__init__.py") },
+    @{ Name = "processing"; Files = @("aircraft_processor.py", "__init__.py") }
+)
+
+foreach ($package in $packages) {
+    $packageDir = Join-Path $sourceRoot $package.Name
+    foreach ($fileName in $package.Files) {
+        $filePath = Join-Path $packageDir $fileName
+        if (-not (Test-Path $filePath)) {
+            throw "Could not find src\$($package.Name)\$fileName under $repoRoot"
+        }
+    }
 }
 
 if (Test-Path $destinationRoot) {
     Remove-Item $destinationRoot -Recurse -Force
 }
 
-New-Item -ItemType Directory -Path $destination -Force | Out-Null
-Copy-Item (Join-Path $source "opensky_client.py") (Join-Path $destination "opensky_client.py")
-Copy-Item (Join-Path $source "__init__.py") (Join-Path $destination "__init__.py")
+New-Item -ItemType Directory -Path $destinationRoot -Force | Out-Null
 Set-Content -Path (Join-Path $destinationRoot "__init__.py") -Value "" -Encoding utf8
 
-Write-Host "Staged OpenSky client at $destination"
+foreach ($package in $packages) {
+    $destination = Join-Path $destinationRoot $package.Name
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    foreach ($fileName in $package.Files) {
+        Copy-Item (Join-Path (Join-Path $sourceRoot $package.Name) $fileName) (Join-Path $destination $fileName)
+    }
+    Write-Host "Staged src\$($package.Name) at $destination"
+}

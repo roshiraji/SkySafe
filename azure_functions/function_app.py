@@ -1,11 +1,11 @@
-"""SkySafe timer function: OpenSky ingestion to Azure Blob Storage.
+"""SkySafe timer functions for OpenSky ingestion and aircraft processing.
 
 The Function App directory is deployed by itself, so this file adds the
-SkySafe ``src`` tree to ``sys.path`` before importing the existing client.
+SkySafe ``src`` tree to ``sys.path`` before importing the existing modules.
 
 - Local ``func start`` uses ``../src`` from the git repository.
 - Azure deployment uses ``vendor/src``, created by ``stage_package.ps1``
-  before publish. That copy is the same ``opensky_client.py``.
+  before publish. That copy includes the OpenSky client and the processor.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ def _ensure_src_on_path() -> None:
                 sys.path.insert(0, app_dir)
             return
     raise ImportError(
-        "SkySafe ingestion code was not found. Local runs use ../src. "
+        "SkySafe source was not found. Local runs use ../src. "
         "Before publishing, run .\\stage_package.ps1 in azure_functions "
         "so vendor/src is included in the package."
     )
@@ -45,6 +45,7 @@ import azure.functions as func  # noqa: E402
 from ingest_job import run_scheduled_ingestion  # noqa: E402
 
 logger = logging.getLogger("skysafe.ingestion")
+processing_logger = logging.getLogger("skysafe.processing")
 app = func.FunctionApp()
 
 
@@ -63,3 +64,25 @@ def ingest_opensky_states(timer: func.TimerRequest) -> None:
     if getattr(timer, "past_due", False):
         logger.warning("OpenSky ingestion timer is past due. Running this occurrence once.")
     run_scheduled_ingestion()
+
+
+@app.timer_trigger(
+    schedule="%PROCESSING_SCHEDULE%",
+    arg_name="timer",
+    run_on_startup=False,
+    use_monitor=True,
+)
+def process_aircraft_snapshots(timer: func.TimerRequest) -> None:
+    """Rebuild aircraft.parquet from raw JSON already stored in Blob Storage.
+
+    The processing modules are imported here so a processing import problem
+    does not prevent ingest_opensky_states from being registered.
+    ``run_on_startup`` is false, and this function does not call OpenSky.
+    """
+    if getattr(timer, "past_due", False):
+        processing_logger.warning(
+            "Aircraft processing timer is past due. Running this occurrence once."
+        )
+    from process_job import run_scheduled_processing
+
+    run_scheduled_processing()
