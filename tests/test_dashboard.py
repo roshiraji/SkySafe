@@ -21,11 +21,15 @@ from dashboard.app import (  # noqa: E402
     TRACK_GAP_SECONDS,
     aircraft_choices,
     aircraft_history,
+    aircraft_history_deck,
+    aircraft_history_markers,
+    filter_history_dates,
     filter_snapshot_dates,
     format_age,
     format_timestamp,
     history_chart,
     latest_known_positions,
+    numeric_level_stats,
     latest_snapshot_positions,
     load_processed_aircraft,
     map_marker_frame,
@@ -345,6 +349,20 @@ def test_coordinates_keep_five_decimals_and_large_numbers_use_separators() -> No
     assert table.iloc[0]["Altitude (ft)"] == "12,500.0"
 
 
+def _chart_layers(chart: object) -> list[object]:
+    layer = getattr(chart, "layer", None)
+    if layer:
+        return list(layer)
+    return [chart]
+
+
+def _mark_name(chart: object) -> str:
+    mark = chart.mark
+    if isinstance(mark, str):
+        return mark
+    return str(getattr(mark, "type", mark))
+
+
 def test_history_chart_marks_points_and_avoids_a_zero_baseline() -> None:
     series = pd.DataFrame(
         {
@@ -359,21 +377,172 @@ def test_history_chart_marks_points_and_avoids_a_zero_baseline() -> None:
 
     low, high = padded_domain(series["value"], minimum_pad=100)
     chart = history_chart(series, "Altitude (ft)")
-    spec = chart.to_dict()
+    layers = _chart_layers(chart)
+    line = next(layer for layer in layers if _mark_name(layer) == "line")
+    points = next(layer for layer in layers if _mark_name(layer) == "circle")
+    spec = line.to_dict()
 
     assert low > 15000
     assert high < 20000
-    assert spec["mark"]["type"] == "line"
-    assert spec["mark"]["point"]
+    assert spec["encoding"]["detail"]["field"] == "segment"
     assert spec["encoding"]["y"]["scale"]["zero"] is False
     assert spec["encoding"]["y"]["scale"]["domain"][0] > 10000
     assert spec["encoding"]["x"]["scale"]["type"] == "utc"
     tooltip_fields = {item["field"] for item in spec["encoding"]["tooltip"]}
-    assert "time_utc" in tooltip_fields
+    assert {"time_utc", "value", "unit"} <= tooltip_fields
+    assert points.data["value"].tolist() == [18500.0, 16075.0]
     assert net_numeric_change(
         pd.DataFrame({"observed_at": series["time"], "altitude_ft": series["value"]}),
         "altitude_ft",
     ) == pytest.approx(-2425.0)
+
+
+def test_history_chart_shows_one_observation_as_a_point() -> None:
+    series = time_series_frame(
+        pd.DataFrame(
+            {
+                "observed_at": pd.to_datetime(["2026-11-01T12:00:00Z"], utc=True),
+                "altitude_ft": [0.0],
+            }
+        ),
+        "altitude_ft",
+    )
+
+    chart = history_chart(series, "Altitude (ft)")
+
+    assert _mark_name(chart) == "circle"
+    assert chart.data["value"].tolist() == [0.0]
+    assert "line" not in {_mark_name(layer) for layer in _chart_layers(chart)}
+
+
+def test_history_chart_does_not_connect_a_gap_longer_than_thirty_minutes() -> None:
+    start = pd.Timestamp("2026-11-01T00:00:00Z")
+    times: list[pd.Timestamp] = []
+    values: list[float] = []
+    for index in range(40):
+        base = start + pd.Timedelta(hours=index)
+        times.extend([base, base + pd.Timedelta(minutes=5)])
+        values.extend([1000.0 + index, 1100.0 + index])
+    times.append(start + pd.Timedelta(hours=50))
+    values.append(0.0)
+    series = time_series_frame(
+        pd.DataFrame({"observed_at": times, "altitude_ft": values}),
+        "altitude_ft",
+    )
+    chart = history_chart(series, "Altitude (ft)")
+    layers = _chart_layers(chart)
+    line = next(layer for layer in layers if _mark_name(layer) == "line")
+    points = next(layer for layer in layers if _mark_name(layer) == "circle")
+
+    assert series["segment"].nunique() == 41
+    assert len(points.data) == 81
+    assert 0.0 in set(points.data["value"])
+    assert set(points.data["segment"]) == set(series["segment"])
+    assert "Segment 41" not in set(line.data["segment"])
+    for _segment, part in line.data.groupby("segment", sort=False):
+        gaps = part.sort_values("time")["time"].diff().dt.total_seconds().dropna()
+        assert (gaps <= TRACK_GAP_SECONDS).all()
+        assert len(part) >= 2
+
+
+def test_filter_history_dates_defaults_to_an_inclusive_range() -> None:
+    history = pd.DataFrame(
+        {
+            "observed_at": pd.to_datetime(
+                [
+                    "2026-11-01T00:00:00Z",
+                    "2026-11-01T23:59:00Z",
+                    "2026-11-03T00:00:00Z",
+                ],
+                utc=True,
+            ),
+            "altitude_ft": [0.0, None, 3000.0],
+            "speed_knots": [100.0, 0.0, None],
+        }
+    )
+
+    filtered = filter_history_dates(history, "2026-11-01", "2026-11-01")
+    stats = numeric_level_stats(filtered, "altitude_ft")
+
+    assert len(filtered) == 2
+    assert stats is not None
+    assert stats["minimum"] == pytest.approx(0.0)
+    assert stats["maximum"] == pytest.approx(0.0)
+    assert stats["median"] == pytest.approx(0.0)
+    assert numeric_level_stats(filtered, "speed_knots")["minimum"] == pytest.approx(0.0)
+    assert len(filter_history_dates(history, "2026-11-01", "2026-11-03")) == 3
+    assert numeric_level_stats(filtered.iloc[0:0], "altitude_ft") is None
+
+
+def test_measurement_table_distinguishes_zero_from_missing() -> None:
+    history = pd.DataFrame(
+        {
+            "observed_at": pd.to_datetime(
+                ["2026-11-01T00:00:00Z", "2026-11-01T00:00:30Z"],
+                utc=True,
+            ),
+            "latitude": [26.1, None],
+            "longitude": [-80.1, -80.2],
+            "altitude_ft": [0.0, None],
+            "speed_knots": [0.0, 12.0],
+            "vertical_rate_fpm": [0.0, None],
+            "time_delta_seconds": [None, 30.0],
+            "altitude_change_ft": [None, 0.0],
+            "speed_change_knots": [None, 12.0],
+            "calculated_vertical_rate_fpm": [None, 0.0],
+        }
+    )
+
+    table = saved_change_table(history)
+
+    assert table.loc[0, "Altitude (ft)"] == "0.0"
+    assert table.loc[1, "Altitude (ft)"] == "unavailable"
+    assert table.loc[0, "Ground speed (knots)"] == "0.0"
+    assert table.loc[0, "Reported vertical rate (ft/min)"] == "0.0"
+    assert table.loc[1, "Reported vertical rate (ft/min)"] == "unavailable"
+    assert table.loc[1, "Altitude change (ft)"] == "0.0"
+    assert table.loc[1, "Calculated vertical rate (ft/min)"] == "0.0"
+    assert table.loc[0, "Calculated vertical rate (ft/min)"] == "no previous observation"
+    assert table.loc[0, "Latitude"] == "26.10000"
+    assert table.loc[1, "Latitude"] == "unavailable"
+
+
+def test_history_map_uses_markers_and_marks_the_latest_position() -> None:
+    history = pd.DataFrame(
+        {
+            "icao24": ["ab9d92", "ab9d92", "ab9d92"],
+            "callsign": ["N848AA", "N848AA", "N848AA"],
+            "observed_at": pd.to_datetime(
+                [
+                    "2026-11-01T00:00:00Z",
+                    "2026-11-01T00:10:00Z",
+                    "2026-11-01T02:00:00Z",
+                ],
+                utc=True,
+            ),
+            "latitude": [26.5, None, 26.8],
+            "longitude": [-80.4, -80.5, -80.2],
+            "altitude_ft": [1000.0, 1100.0, 0.0],
+            "speed_knots": [100.0, 90.0, 80.0],
+        }
+    )
+
+    markers = aircraft_history_markers(history)
+    deck = aircraft_history_deck(markers)
+    layer_types = [layer.type for layer in deck.layers]
+
+    assert markers["role"].tolist() == ["Saved position", "Latest saved position"]
+    assert markers["longitude"].tolist() == [-80.4, -80.2]
+    assert markers["latitude"].tolist() == [26.5, 26.8]
+    assert "PathLayer" not in layer_types
+    assert layer_types == ["ScatterplotLayer", "ScatterplotLayer"]
+    latest = deck.layers[-1]
+    assert "[longitude, latitude]" in str(latest.get_position)
+    assert "[latitude, longitude]" not in str(latest.get_position)
+    latest_row = latest.data[0]
+    assert latest_row["longitude"] == pytest.approx(-80.2)
+    assert latest_row["latitude"] == pytest.approx(26.8)
+    assert latest_row["role"] == "Latest saved position"
 
 
 def test_change_table_keeps_altitude_change_when_vertical_rate_is_blank() -> None:
