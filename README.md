@@ -188,6 +188,8 @@ The same launch works without activating the environment first:
 
 Streamlit opens http://localhost:8501. Stop it with Ctrl+C.
 
+The container image in `Dockerfile` is a separate way to run this same page. It sets `SKYSAFE_DATA_SOURCE=azure` and does not change the local command above. Build, local checks, and the proposed Container Apps commands are in `docs/dashboard_container.md`. That document does not create Azure resources.
+
 If Azure mode says credentials are unavailable, run `az login` again and click **Refresh Data**. A permission message means the signed-in account needs Storage Blob Data Reader on `processed-aircraft`. A missing-blob message means neither `current.json` nor the legacy `aircraft.parquet` blob is available. A corrupt-file message means the download succeeded and the bytes were not a Parquet table. If `current.json` is present but unreadable, the page reports that and does not open the legacy blob. The local file missing message stays on Local Parquet and does not imply an Azure failure.
 
 ## Azure Functions ingestion
