@@ -162,7 +162,7 @@ The first metric row is **full-table inference**. It scores every loaded row wit
 
 If `models/anomaly/` has no trained file, the section says the model is unavailable and still shows rule results. If the table is missing a required column, the section says the schema is incompatible.
 
-The sidebar shows when the Parquet data was last updated and when the dashboard loaded that copy. Those times are different. **Data updated** is the local file time or the blob's last-modified time in UTC. **Dashboard loaded** is when this Streamlit process read it. The processed table is cached for 5 minutes. **Refresh Data** clears only that cache and reads the selected source again.
+The sidebar **Time zone** control defaults to Eastern Time (`America/New_York`) and can be switched to UTC. Eastern Time follows EST and EDT. Displayed clocks, chart axes, tooltips, date filters, and dataset coverage use that zone. Stored columns, elapsed times, observation gaps, position age, vertical rate, and the held-out model window stay in UTC. Date filters use calendar days in the selected zone and convert those midnights back to UTC before keeping rows. CSV exports include both a UTC column and an Eastern Time column. **Data updated** is the local file time or the blob's last-modified time, shown in the selected zone. **Dashboard loaded** is when this Streamlit process read it. The processed table is cached for 5 minutes. **Refresh Data** clears only that cache and reads the selected source again.
 
 Azure mode uses `DefaultAzureCredential`. On this computer that is the Azure CLI session from `az login`. The dashboard needs **Storage Blob Data Reader** on `processed-aircraft`. It does not use a storage account key. Optional environment variables:
 

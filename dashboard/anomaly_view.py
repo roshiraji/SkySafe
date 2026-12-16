@@ -15,6 +15,15 @@ import streamlit as st
 
 from analysis.inference import MODEL_NAMES, detection_label, held_out_summary
 from analysis.isolation_forest import MODEL_A, MODEL_B
+from dashboard.time_display import (
+    EASTERN_ZONE,
+    UTC_ZONE,
+    active_display_zone,
+    format_timestamp,
+    inclusive_zone_window,
+    zone_name,
+    zoned_date,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = PROJECT_ROOT / "models" / "anomaly"
@@ -127,12 +136,12 @@ def _show_model_status(messages: dict, metadata: dict, selected: str, updated_at
         return
     features = ", ".join(details.get("feature_names", []))
     st.caption(
-        f"{MODEL_LABELS[selected]} was fit on snapshots from {details.get('training_start')} "
-        f"through {details.get('training_end')}. "
+        f"{MODEL_LABELS[selected]} was fit on snapshots from {format_timestamp(details.get('training_start'))} "
+        f"through {format_timestamp(details.get('training_end'))}. "
         f"Features: {features}. "
         f"Frozen unusualness cutoff: {details.get('score_threshold')}. "
-        f"Training file time: {details.get('dataset_modified_at')}. "
-        f"Current table time: {updated_at}. "
+        f"Training file time: {format_timestamp(details.get('dataset_modified_at'))}. "
+        f"Current table time: {format_timestamp(updated_at)}. "
         "A newer table still uses this saved cutoff until you run the training command again."
     )
 
@@ -184,7 +193,7 @@ def _show_held_out(table: pd.DataFrame, metadata: dict, model_name: str) -> None
         st.metric("Rows before the held-out window", f"{summary['rows_before_window']:,}", border=True)
         st.metric("Rows after the held-out window", f"{summary['rows_after_window']:,}", border=True)
     st.caption(
-        f"Held-out test window: {summary['test_start']} through {summary['test_end']}. "
+        f"Held-out test window: {format_timestamp(summary['test_start'])} through {format_timestamp(summary['test_end'])}. "
         f"Snapshots in that window: {summary['window_rows']}. "
         "The held-out flag count uses only model-eligible rows inside this saved window. "
         "The December 15, 2026 experiment is written in docs/anomaly_evaluation.md. "
@@ -197,18 +206,21 @@ def _filter_results(table: pd.DataFrame, model_name: str) -> pd.DataFrame:
     working = table
     stamps = pd.to_datetime(working["observed_at"], utc=True, errors="coerce") if "observed_at" in working.columns else pd.Series(dtype="datetime64[ns, UTC]")
     with st.container(horizontal=True, vertical_alignment="bottom"):
+        zone = active_display_zone()
         if stamps.notna().any():
-            start_default = stamps.min().date()
-            end_default = stamps.max().date()
+            start_default = zoned_date(stamps.min(), zone)
+            end_default = zoned_date(stamps.max(), zone)
             selected_dates = st.date_input(
-                "Dates",
+                f"Dates ({zone_name(zone)})",
                 value=(start_default, end_default),
                 min_value=start_default,
                 max_value=end_default,
-                key=f"anomaly_dates_{start_default}_{end_default}",
+                key=f"anomaly_dates_{zone}_{start_default}_{end_default}",
+                help="Inclusive calendar days in the selected time zone. The boundaries are converted to UTC before rows are kept. Model window counts stay on the saved UTC boundaries.",
             )
         else:
             selected_dates = None
+            zone = active_display_zone()
         identifier = st.text_input("Aircraft identifier", key="anomaly_icao", placeholder="ICAO24")
         method = st.segmented_control(
             "Detection method",
@@ -226,8 +238,7 @@ def _filter_results(table: pd.DataFrame, model_name: str) -> pd.DataFrame:
     )
     filtered = working
     if isinstance(selected_dates, tuple) and len(selected_dates) == 2 and stamps.notna().any():
-        start = pd.Timestamp(selected_dates[0], tz="UTC")
-        end = pd.Timestamp(selected_dates[1], tz="UTC") + pd.Timedelta(days=1)
+        start, end = inclusive_zone_window(selected_dates[0], selected_dates[1], zone)
         filtered = filtered.loc[stamps.loc[filtered.index].ge(start) & stamps.loc[filtered.index].lt(end)]
     query = identifier.strip().lower()
     if query and "icao24" in filtered.columns:
@@ -324,6 +335,19 @@ def _show_scatter(table: pd.DataFrame, model_name: str) -> None:
     if plotted.empty:
         st.info("Altitude and ground speed are not available for a scatter plot.")
         return
+    tooltip = [
+        alt.Tooltip("icao24:N", title="ICAO24"),
+        alt.Tooltip("callsign:N", title="Callsign"),
+        alt.Tooltip("altitude_ft:Q", title="Altitude (ft)", format=",.1f"),
+        alt.Tooltip("speed_knots:Q", title="Ground speed (knots)", format=",.1f"),
+        alt.Tooltip("detection:N", title="Detection"),
+        alt.Tooltip("unusualness_score:Q", title="Unusualness score", format=".4f"),
+    ]
+    if "observed_at" in plotted.columns:
+        plotted["observed_label"] = plotted["observed_at"].map(format_timestamp)
+        tooltip.append(
+            alt.Tooltip("observed_label:N", title=f"Observed at ({zone_name(active_display_zone())})")
+        )
     chart = (
         alt.Chart(plotted)
         .mark_circle(size=40, opacity=0.7)
@@ -335,7 +359,7 @@ def _show_scatter(table: pd.DataFrame, model_name: str) -> None:
                 scale=alt.Scale(domain=list(DETECTION_COLORS), range=list(DETECTION_COLORS.values())),
                 title="Detection",
             ),
-            alt.Tooltip(["icao24", "callsign", "altitude_ft", "speed_knots", "detection", "unusualness_score"]),
+            tooltip=tooltip,
         )
         .properties(title="Altitude versus ground speed", height=320)
     )
@@ -417,7 +441,12 @@ def _show_table(filtered: pd.DataFrame) -> None:
     display = filtered.loc[:, columns].copy() if columns else filtered.copy()
     if "observed_at" in display.columns:
         stamps = pd.to_datetime(display["observed_at"], utc=True, errors="coerce")
-        display["observed_at"] = stamps.dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+        utc_times = stamps.map(lambda value: format_timestamp(value, UTC_ZONE))
+        eastern_times = stamps.map(lambda value: format_timestamp(value, EASTERN_ZONE))
+        display = display.drop(columns=["observed_at"])
+        insert_at = 2 if "callsign" in display.columns else 1
+        display.insert(insert_at, "Observed at (Eastern Time)", eastern_times)
+        display.insert(insert_at, "Observed at (UTC)", utc_times)
     for column, digits in (("latitude", 5), ("longitude", 5), ("unusualness_score", 4)):
         if column in display.columns:
             numbers = pd.to_numeric(display[column], errors="coerce")
@@ -430,7 +459,6 @@ def _show_table(filtered: pd.DataFrame) -> None:
         columns={
             "icao24": "ICAO24",
             "callsign": "Callsign",
-            "observed_at": "Observed at (UTC)",
             "detection": "Detection",
             "rule_explanation": "Rule explanation",
             "unusualness_score": "Unusualness score",

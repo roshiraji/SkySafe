@@ -26,6 +26,18 @@ if str(PROJECT_ROOT) not in sys.path:
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from dashboard import azure_data  # noqa: E402
+from dashboard.time_display import (  # noqa: E402
+    DISPLAY_ZONE_KEY,
+    DISPLAY_ZONE_LABELS,
+    UTC_ZONE,
+    active_display_zone,
+    clock_time,
+    format_timestamp,
+    inclusive_zone_window,
+    timestamp_export_columns,
+    zone_name,
+    zoned_date,
+)
 from ingestion.opensky_client import (  # noqa: E402
     DEFAULT_BOUNDING_BOX,
     OpenSkyConfig,
@@ -95,9 +107,9 @@ RAW_DISPLAY_COLUMNS = [
     "squawk",
 ]
 COLUMN_LABELS = {
-    "observed_at": "Observed at (UTC)",
-    "position_at": "Position at (UTC)",
-    "time": "Observation time (UTC)",
+    "observed_at": "Observed at",
+    "position_at": "Position at",
+    "time": "Observation time",
     "time_delta_seconds": "Gap (seconds)",
     "altitude_change_ft": "Altitude change (ft)",
     "speed_change_knots": "Speed change (knots)",
@@ -242,16 +254,18 @@ def latest_snapshot_positions(frame: pd.DataFrame) -> pd.DataFrame:
     return latest_known_positions(frame.loc[stamps.eq(latest)].copy())
 
 
-def filter_snapshot_dates(frame: pd.DataFrame, start_date: object, end_date: object) -> pd.DataFrame:
-    """Keep rows whose snapshot date falls in the inclusive UTC date range."""
+def filter_snapshot_dates(
+    frame: pd.DataFrame,
+    start_date: object,
+    end_date: object,
+    zone: str | None = None,
+) -> pd.DataFrame:
+    """Keep rows whose snapshot calendar date is inside the selected zone's dates."""
 
     stamps = snapshot_timestamps(frame)
     if not stamps.notna().any():
         return frame.iloc[0:0].copy()
-    start = pd.Timestamp(start_date).tz_localize("UTC") if pd.Timestamp(start_date).tzinfo is None else pd.Timestamp(start_date).tz_convert("UTC")
-    end = pd.Timestamp(end_date).tz_localize("UTC") if pd.Timestamp(end_date).tzinfo is None else pd.Timestamp(end_date).tz_convert("UTC")
-    start = start.normalize()
-    end = end.normalize() + pd.Timedelta(days=1)
+    start, end = inclusive_zone_window(start_date, end_date, zone)
     return frame.loc[stamps.ge(start) & stamps.lt(end)].copy()
 
 
@@ -673,26 +687,30 @@ def time_axis_format(start: pd.Timestamp, end: pd.Timestamp) -> str:
     return "%Y-%m-%d"
 
 
-def history_chart(series: pd.DataFrame, label: str) -> alt.LayerChart | alt.Chart:
-    """One UTC chart for every saved value of one measurement.
+def history_chart(series: pd.DataFrame, label: str, zone: str | None = None) -> alt.LayerChart | alt.Chart:
+    """One chart for every saved value of one measurement.
 
+    The plotted clock time is the selected zone. ``time`` stays the original
+    UTC instant and is still used to keep segments in chronological order.
     ``detail`` is the segment id from ``time_series_frame``. A line is drawn
     only inside a segment that has at least two observations, so a gap longer
     than 30 minutes is not connected and is not filled in. A segment with one
     observation is still a point.
     """
 
+    selected = zone or active_display_zone()
     plot = series.copy()
-    plot["time_utc"] = plot["time"].map(format_timestamp)
+    plot["time_axis"] = clock_time(plot["time"], selected)
+    plot["time_label"] = plot["time"].map(lambda value: format_timestamp(value, selected))
     plot["unit"] = _measurement_unit(label)
     y_min, y_max = padded_domain(plot["value"], value_pad(label))
-    x_min, x_max = time_domain(plot["time"])
+    x_min, x_max = time_domain(plot["time_axis"])
     sizes = plot.groupby("segment", sort=False)["value"].transform("size")
     lines = plot.loc[sizes >= 2]
     points = (
         alt.Chart(plot)
         .mark_circle(color="#0B3A82", size=70, opacity=1)
-        .encode(**_history_encodings(label, x_min, x_max, y_min, y_max))
+        .encode(**_history_encodings(label, x_min, x_max, y_min, y_max, selected))
     )
     if lines.empty:
         return points.properties(height=280)
@@ -700,7 +718,7 @@ def history_chart(series: pd.DataFrame, label: str) -> alt.LayerChart | alt.Char
         alt.Chart(lines)
         .mark_line(color="#0B3A82", strokeWidth=2)
         .encode(
-            **_history_encodings(label, x_min, x_max, y_min, y_max),
+            **_history_encodings(label, x_min, x_max, y_min, y_max, selected),
             detail="segment:N",
         )
     )
@@ -713,11 +731,13 @@ def _history_encodings(
     x_max: pd.Timestamp,
     y_min: float,
     y_max: float,
+    zone: str,
 ) -> dict[str, object]:
+    title = f"Time ({zone_name(zone)})"
     return {
         "x": alt.X(
-            "time:T",
-            title="Time (UTC)",
+            "time_axis:T",
+            title=title,
             scale=alt.Scale(
                 type="utc",
                 domain=[x_min.isoformat(), x_max.isoformat()],
@@ -731,7 +751,7 @@ def _history_encodings(
             scale=alt.Scale(domain=[y_min, y_max], zero=False, nice=False),
         ),
         "tooltip": [
-            alt.Tooltip("time_utc:N", title="Time (UTC)"),
+            alt.Tooltip("time_label:N", title=title),
             alt.Tooltip("value:Q", title=label, format=",.1f"),
             alt.Tooltip("unit:N", title="Unit"),
         ],
@@ -742,28 +762,15 @@ def filter_history_dates(
     history: pd.DataFrame,
     start_date: object,
     end_date: object,
+    zone: str | None = None,
 ) -> pd.DataFrame:
-    """Keep rows whose chart time falls on the inclusive UTC dates."""
+    """Keep rows whose chart time falls on the inclusive dates in ``zone``."""
 
     column = time_column(history)
     if history.empty or column is None or start_date is None or end_date is None:
         return history.iloc[0:0].copy()
     stamps = _timestamps(history[column])
-    start = pd.Timestamp(start_date)
-    end = pd.Timestamp(end_date)
-    if start.tzinfo is None:
-        start = start.tz_localize("UTC")
-    else:
-        start = start.tz_convert("UTC")
-    if end.tzinfo is None:
-        end = end.tz_localize("UTC")
-    else:
-        end = end.tz_convert("UTC")
-    start = start.normalize()
-    end = end.normalize()
-    if end < start:
-        start, end = end, start
-    end = end + pd.Timedelta(days=1)
+    start, end = inclusive_zone_window(start_date, end_date, zone)
     return history.loc[stamps.ge(start) & stamps.lt(end)].copy()
 
 
@@ -826,7 +833,10 @@ def saved_change_table(history: pd.DataFrame) -> pd.DataFrame:
     for index, row in history.iterrows():
         record: dict[str, object] = {}
         if timestamp is not None:
-            record[COLUMN_LABELS.get(timestamp, timestamp)] = format_timestamp(row.get(timestamp))
+            label = COLUMN_LABELS.get(timestamp, timestamp)
+            instant = row.get(timestamp)
+            record[f"{label} (UTC)"] = format_timestamp(instant, UTC_ZONE)
+            record[f"{label} (Eastern Time)"] = format_timestamp(instant, "America/New_York")
         if "latitude" in history.columns:
             record["Latitude"] = _format_coordinate(row.get("latitude"))
         if "longitude" in history.columns:
@@ -890,26 +900,13 @@ def first_present(
     return None
 
 
-def status_message(latest: pd.Timestamp | None, now: datetime) -> str:
+def status_message(latest: pd.Timestamp | None, now: datetime, zone: str | None = None) -> str:
     """Describe the saved data as latest known positions, and give its age."""
 
     return (
         "These are the latest known positions from the saved file, not a real-time track. "
-        f"Newest observation: {format_timestamp(latest)}. Data age: {format_age(latest, now)}."
+        f"Newest observation: {format_timestamp(latest, zone)}. Data age: {format_age(latest, now)}."
     )
-
-
-def format_timestamp(value: object) -> str:
-    """Format a timestamp as UTC, or ``unavailable`` when it is missing."""
-
-    if value is None or pd.isna(value):
-        return "unavailable"
-    stamp = pd.Timestamp(value)
-    if stamp.tzinfo is None:
-        stamp = stamp.tz_localize("UTC")
-    else:
-        stamp = stamp.tz_convert("UTC")
-    return stamp.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
 def format_age(latest: object, now: datetime) -> str:
@@ -1051,6 +1048,20 @@ def _copy_frame(payload: dict[str, object]) -> dict[str, object]:
     return payload
 
 
+def _select_display_zone() -> str:
+    """Sidebar clock. Stored observations and elapsed times stay in UTC."""
+
+    choice = st.sidebar.radio(
+        "Time zone",
+        list(DISPLAY_ZONE_LABELS),
+        index=0,
+        key=DISPLAY_ZONE_KEY,
+        help="Eastern Time follows EST and EDT. Filters use calendar days in this zone and compare them with UTC instants.",
+    )
+    st.sidebar.caption("Stored timestamps remain UTC. Elapsed times are unchanged.")
+    return DISPLAY_ZONE_LABELS[str(choice)]
+
+
 def _select_data_source() -> str:
     options = [LOCAL_SOURCE, AZURE_SOURCE]
     default = default_data_source()
@@ -1069,6 +1080,7 @@ def _select_data_source() -> str:
 def main() -> None:
     st.set_page_config(page_title="SkySafe", layout="wide")
     source = _select_data_source()
+    _select_display_zone()
     loaded = load_selected_source(source)
     _show_source_details(loaded)
 
@@ -1122,6 +1134,9 @@ def _show_processed_dashboard(
     summary = observation_summary(frame)
     st.sidebar.write(f"Observations loaded: {summary['observations']:,}")
     st.sidebar.write(f"Unique aircraft: {summary['unique_aircraft']:,}")
+    coverage = dataset_coverage(frame)
+    if coverage:
+        st.sidebar.write(f"Dataset coverage: {coverage}")
 
     if not summary["has_icao24"] and not frame.empty:
         st.warning("This file has no ICAO24 column, so aircraft cannot be counted or selected.")
@@ -1163,10 +1178,13 @@ def _show_overview(
     latest.metric("Latest observation", format_timestamp(summary["latest"]))
     st.info(status_message(summary["latest"], now))
     source_name = str(loaded.get("source") or LOCAL_SOURCE)
+    coverage = dataset_coverage(frame)
+    coverage_text = f" Dataset coverage: {coverage}." if coverage else ""
     st.caption(
         f"Source: {source_name}. "
         f"Data updated: {format_timestamp(loaded.get('updated_at'))}. "
-        f"Dashboard loaded this copy: {format_timestamp(loaded.get('loaded_at'))}. "
+        f"Dashboard loaded this copy: {format_timestamp(loaded.get('loaded_at'))}."
+        f"{coverage_text} "
         "Refresh Data reloads the selected source. This page does not follow aircraft live."
     )
     _show_map(frame, config)
@@ -1245,20 +1263,21 @@ def _apply_overview_dates(frame: pd.DataFrame, stamps: pd.Series) -> pd.DataFram
     valid = stamps.dropna()
     if valid.empty:
         return frame
-    start_default = valid.min().date()
-    end_default = valid.max().date()
+    zone = active_display_zone()
+    start_default = zoned_date(valid.min(), zone)
+    end_default = zoned_date(valid.max(), zone)
     selected = st.date_input(
-        "Snapshot dates",
+        f"Snapshot dates ({zone_name(zone)})",
         value=(end_default, end_default),
         min_value=start_default,
         max_value=end_default,
-        key="overview_snapshot_dates",
-        help="Filters by the snapshot collection date in UTC. The default is the latest date.",
+        key=f"overview_snapshot_dates_{zone}",
+        help="Inclusive calendar days in the selected time zone. The boundaries are converted to UTC before rows are kept.",
     )
     if isinstance(selected, tuple) and len(selected) == 2:
-        return filter_snapshot_dates(frame, selected[0], selected[1])
+        return filter_snapshot_dates(frame, selected[0], selected[1], zone)
     if not isinstance(selected, tuple):
-        return filter_snapshot_dates(frame, selected, selected)
+        return filter_snapshot_dates(frame, selected, selected, zone)
     return frame
 
 
@@ -1351,11 +1370,12 @@ def _show_aircraft_history(frame: pd.DataFrame, now: datetime, box: object | Non
     _show_filtered_stats(filtered)
 
     st.caption(
-        "Each chart uses one UTC time axis for the selected dates. "
+        f"Each chart uses one {zone_name(active_display_zone())} time axis for the selected dates. "
         f"A gap longer than {TRACK_GAP_MINUTES} minutes starts a new segment, "
         "and the line is not drawn across that gap. "
         "A segment with one observation is a point. "
-        "Missing measurements are omitted and are not interpolated."
+        "Missing measurements are omitted and are not interpolated. "
+        "Gaps are measured from the stored UTC timestamps."
     )
     altitude = first_present(history, ALTITUDE_FIELDS)
     speed = first_present(history, SPEED_FIELDS)
@@ -1382,16 +1402,17 @@ def _select_history_dates(history: pd.DataFrame, icao24: str) -> pd.DataFrame:
     if bounds is None:
         return history
     start_default, end_default = bounds
+    zone = active_display_zone()
     selected = st.date_input(
-        "Observation dates (UTC)",
+        f"Observation dates ({zone_name(zone)})",
         value=(start_default, end_default),
         min_value=start_default,
         max_value=end_default,
-        help="Inclusive UTC dates. The default is the first and last saved observation for this aircraft.",
-        key=f"history_dates_{icao24}_{start_default.isoformat()}_{end_default.isoformat()}",
+        help="Inclusive calendar days in the selected time zone. The boundaries are converted to UTC before rows are kept.",
+        key=f"history_dates_{icao24}_{zone}_{start_default.isoformat()}_{end_default.isoformat()}",
     )
     if isinstance(selected, tuple) and len(selected) == 2 and selected[0] is not None and selected[1] is not None:
-        return filter_history_dates(history, selected[0], selected[1])
+        return filter_history_dates(history, selected[0], selected[1], zone)
     st.caption("Select both a start date and an end date.")
     return history.iloc[0:0].copy()
 
@@ -1403,7 +1424,8 @@ def _history_date_bounds(history: pd.DataFrame) -> tuple[object, object] | None:
     stamps = _timestamps(history[column]).dropna()
     if stamps.empty:
         return None
-    return stamps.min().date(), stamps.max().date()
+    zone = active_display_zone()
+    return zoned_date(stamps.min(), zone), zoned_date(stamps.max(), zone)
 
 
 def _show_filtered_stats(filtered: pd.DataFrame) -> None:
@@ -1558,8 +1580,13 @@ def _show_raw_snapshot(config: OpenSkyConfig | None, config_error: str | None) -
 
     records = state_vectors_to_records(payload)
     frame = pd.DataFrame.from_records(records)
+    opensky_time = payload.get("time")
+    if isinstance(opensky_time, (int, float)) and not isinstance(opensky_time, bool):
+        shown_time = format_timestamp(pd.to_datetime(opensky_time, unit="s", utc=True))
+    else:
+        shown_time = "unavailable"
     st.write(
-        f"File `{raw_path.name}` · OpenSky time `{payload.get('time')}` · {len(frame)} aircraft."
+        f"File `{raw_path.name}` · OpenSky time `{opensky_time}` ({shown_time}) · {len(frame)} aircraft."
     )
     st.caption("This is the newest raw JSON snapshot saved by the OpenSky client.")
     if frame.empty:
@@ -1586,13 +1613,35 @@ def _load_config() -> tuple[OpenSkyConfig | None, str | None]:
     return config, None
 
 
+def dataset_coverage(frame: pd.DataFrame) -> str | None:
+    """Earliest and latest stored observation, shown in the selected time zone."""
+
+    column = time_column(frame)
+    if column is None:
+        return None
+    stamps = _timestamps(frame[column]).dropna()
+    if stamps.empty:
+        return None
+    return f"{format_timestamp(stamps.min())} through {format_timestamp(stamps.max())}"
+
+
 def _display_table(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
     table = frame.loc[:, columns].copy()
-    for column in table.columns:
+    exported: list[pd.Series] = []
+    drop: list[str] = []
+    for column in list(table.columns):
         if pd.api.types.is_datetime64_any_dtype(table[column]):
-            stamps = _timestamps(table[column])
-            table[column] = stamps.dt.strftime("%Y-%m-%d %H:%M:%S UTC")
-        elif column in {"latitude", "longitude"}:
+            label = COLUMN_LABELS.get(column, column)
+            pairs = timestamp_export_columns(_timestamps(table[column]), label)
+            for name, values in pairs.items():
+                exported.append(values.rename(name))
+            drop.append(column)
+    if drop:
+        table = table.drop(columns=drop)
+    if exported:
+        table = pd.concat([pd.concat(exported, axis=1), table], axis=1)
+    for column in table.columns:
+        if column in {"latitude", "longitude"}:
             numbers = pd.to_numeric(table[column], errors="coerce")
             table[column] = numbers.map(lambda value: "" if pd.isna(value) else f"{float(value):.5f}")
         elif pd.api.types.is_numeric_dtype(table[column]) and not pd.api.types.is_bool_dtype(

@@ -132,7 +132,9 @@ def test_load_counts_aircraft_and_coerces_coordinates(tmp_path: Path) -> None:
     assert result.problem is None
     assert summary["unique_aircraft"] == 2
     assert summary["observations"] == 3
-    assert format_timestamp(summary["latest"]) == "2026-11-13 00:02:00 UTC"
+    assert format_timestamp(summary["latest"]) == "2026-11-12 19:02:00 EST"
+    assert format_timestamp(summary["latest"], "UTC") == "2026-11-13 00:02:00 UTC"
+    assert result.frame.loc[2, "observed_at"] == pd.Timestamp("2026-11-13T00:02:00Z")
     assert result.frame["latitude"].tolist()[0] == pytest.approx(26.5)
     assert result.frame.loc[0, "callsign"] == "N100"
 
@@ -389,7 +391,10 @@ def test_history_chart_marks_points_and_avoids_a_zero_baseline() -> None:
     assert spec["encoding"]["y"]["scale"]["domain"][0] > 10000
     assert spec["encoding"]["x"]["scale"]["type"] == "utc"
     tooltip_fields = {item["field"] for item in spec["encoding"]["tooltip"]}
-    assert {"time_utc", "value", "unit"} <= tooltip_fields
+    assert {"time_label", "value", "unit"} <= tooltip_fields
+    assert spec["encoding"]["x"]["title"] == "Time (Eastern Time)"
+    assert points.data["time_label"].tolist()[0] == "2026-11-12 20:22:14 EST"
+    assert points.data["time"].iloc[0] == pd.Timestamp("2026-11-13T01:22:14Z")
     assert points.data["value"].tolist() == [18500.0, 16075.0]
     assert net_numeric_change(
         pd.DataFrame({"observed_at": series["time"], "altitude_ft": series["value"]}),
@@ -461,7 +466,7 @@ def test_filter_history_dates_defaults_to_an_inclusive_range() -> None:
         }
     )
 
-    filtered = filter_history_dates(history, "2026-11-01", "2026-11-01")
+    filtered = filter_history_dates(history, "2026-11-01", "2026-11-01", zone="UTC")
     stats = numeric_level_stats(filtered, "altitude_ft")
 
     assert len(filtered) == 2
@@ -470,7 +475,7 @@ def test_filter_history_dates_defaults_to_an_inclusive_range() -> None:
     assert stats["maximum"] == pytest.approx(0.0)
     assert stats["median"] == pytest.approx(0.0)
     assert numeric_level_stats(filtered, "speed_knots")["minimum"] == pytest.approx(0.0)
-    assert len(filter_history_dates(history, "2026-11-01", "2026-11-03")) == 3
+    assert len(filter_history_dates(history, "2026-11-01", "2026-11-03", zone="UTC")) == 3
     assert numeric_level_stats(filtered.iloc[0:0], "altitude_ft") is None
 
 
@@ -593,7 +598,8 @@ def test_status_message_distinguishes_saved_positions_from_live_tracking() -> No
 
     assert "latest known positions" in message
     assert "not a real-time track" in message
-    assert "2026-11-13 00:22:52 UTC" in message
+    assert "2026-11-12 19:22:52 EST" in message
+    assert "2026-11-13 00:22:52 UTC" in status_message(LATEST, NOW, zone="UTC")
     assert "Data age: 2 hours." in message
     assert "dangerous" not in message.casefold()
     assert "crash" not in message.casefold()
@@ -680,6 +686,79 @@ def test_latest_snapshot_uses_collection_time_not_position_time() -> None:
 
     assert set(positions["icao24"]) == {"newac"}
     assert set(filtered["icao24"]) == {"newac"}
+
+
+def test_eastern_display_follows_daylight_saving() -> None:
+    summer = pd.Timestamp("2026-07-15T16:00:00Z")
+    winter = pd.Timestamp("2026-01-15T16:00:00Z")
+
+    assert format_timestamp(summer, "America/New_York") == "2026-07-15 12:00:00 EDT"
+    assert format_timestamp(winter, "America/New_York") == "2026-01-15 11:00:00 EST"
+    assert format_timestamp(summer, "UTC") == "2026-07-15 16:00:00 UTC"
+
+
+def test_date_filters_use_eastern_calendar_days_and_keep_utc_instants() -> None:
+    observed = pd.to_datetime(
+        [
+            "2026-03-08T04:30:00Z",
+            "2026-03-08T05:00:00Z",
+            "2026-03-09T03:30:00Z",
+            "2026-03-09T04:00:00Z",
+            "2026-11-01T03:30:00Z",
+            "2026-11-01T04:00:00Z",
+            "2026-11-01T05:30:00Z",
+            "2026-11-01T06:30:00Z",
+            "2026-11-02T04:59:00Z",
+            "2026-11-02T05:00:00Z",
+        ],
+        utc=True,
+    )
+    history = pd.DataFrame({"observed_at": observed, "altitude_ft": range(len(observed))})
+    stored = history["observed_at"].copy()
+
+    spring = filter_history_dates(history, "2026-03-08", "2026-03-08", zone="America/New_York")
+    fall = filter_history_dates(history, "2026-11-01", "2026-11-01", zone="America/New_York")
+    utc_day = filter_snapshot_dates(
+        history.assign(icao24="abc123"),
+        "2026-11-01",
+        "2026-11-01",
+        zone="UTC",
+    )
+
+    assert list(spring["observed_at"]) == [
+        pd.Timestamp("2026-03-08T05:00:00Z"),
+        pd.Timestamp("2026-03-09T03:30:00Z"),
+    ]
+    assert list(fall["observed_at"]) == [
+        pd.Timestamp("2026-11-01T04:00:00Z"),
+        pd.Timestamp("2026-11-01T05:30:00Z"),
+        pd.Timestamp("2026-11-01T06:30:00Z"),
+        pd.Timestamp("2026-11-02T04:59:00Z"),
+    ]
+    assert pd.Timestamp("2026-11-01T03:30:00Z") in set(utc_day["observed_at"])
+    assert pd.Timestamp("2026-11-02T04:59:00Z") not in set(utc_day["observed_at"])
+    assert history["observed_at"].equals(stored)
+
+
+def test_measurement_csv_includes_utc_and_eastern_columns() -> None:
+    history = pd.DataFrame(
+        {
+            "observed_at": pd.to_datetime(["2026-11-13T00:02:00Z"], utc=True),
+            "altitude_ft": [1000.0],
+            "time_delta_seconds": [None],
+            "altitude_change_ft": [None],
+        }
+    )
+
+    table = saved_change_table(history)
+    exported = table.to_csv(index=False)
+
+    assert table.loc[0, "Observed at (UTC)"] == "2026-11-13 00:02:00 UTC"
+    assert table.loc[0, "Observed at (Eastern Time)"] == "2026-11-12 19:02:00 EST"
+    assert "Observed at (UTC)" in exported
+    assert "Observed at (Eastern Time)" in exported
+    assert history.loc[0, "observed_at"] == pd.Timestamp("2026-11-13T00:02:00Z")
+    assert format_age(history.loc[0, "observed_at"], NOW) == "2 hours 20 minutes"
 
 
 def test_dashboard_app_runs() -> None:
