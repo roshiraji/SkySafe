@@ -4,7 +4,7 @@ Deployed on 16 December 2026 to the Azure for Students subscription, in Canada C
 
 The hosted page is https://app-skysafe-dashboard.delightfulbeach-ded6872f.canadacentral.azurecontainerapps.io/
 
-A browser request redirects to Microsoft Entra sign-in. Only `rrajimon2025@fau.edu`, which has the Dashboard user role, is assigned. Anonymous requests receive 401, or 302 to the sign-in page, and do not receive aircraft data. The signed-in dashboard has not been clicked through yet.
+The container revision is healthy. A browser request redirects to Microsoft Entra sign-in. Anonymous requests receive 401, or 302 to the sign-in page, and do not receive aircraft data. Signed-in dashboard verification awaits FAU administrator consent.
 
 | Setting | Actual value |
 | --- | --- |
@@ -17,8 +17,8 @@ A browser request redirects to Microsoft Entra sign-in. Only `rrajimon2025@fau.e
 | Size | 0.5 vCPU, 1 GiB, minimum 0 replicas, maximum 1 |
 | Port | 8501, external HTTPS, insecure HTTP redirected |
 | Pull identity | user-assigned `id-skysafe-dashboard-pull`, AcrPull on the registry only |
-| Data identity | system-assigned principal `ffc251d9-3ac0-4029-a6cb-e8ba72c0848f`, Storage Blob Data Reader on `processed-aircraft` only |
-| Entra app | `SkySafe Dashboard`, client `c03f6280-5bd4-43a1-b34d-4c04e45c64e8`, assignment required |
+| Data identity | system-assigned identity, Storage Blob Data Reader on `processed-aircraft` only |
+| Entra app | `SkySafe Dashboard`, assignment required. The client id is stored in Azure, not in this file. |
 
 The image tag built on this machine is `skysafe-dashboard:local`. The container listens on port 8501. A local check maps that port to host port 8502 so it does not take the existing dashboard on port 8501.
 
@@ -50,7 +50,7 @@ The image sets `SKYSAFE_DATA_SOURCE=azure`, `AZURE_STORAGE_ACCOUNT_NAME=stskysaf
 - `bootstrap.json` is not a dataset pointer and is not read.
 - A pointer that exists but cannot be parsed, or a version blob that cannot be read, raises an error and does not open the legacy blob.
 
-The hosted app sets `AZURE_TOKEN_CREDENTIALS=prod`. azure-identity 1.27 then uses only environment, workload-identity, and managed-identity credentials. No `AZURE_CLIENT_ID` is set, so the token request uses the system-assigned identity rather than the user-assigned pull identity. A token taken inside the running container had object id `ffc251d9-3ac0-4029-a6cb-e8ba72c0848f`, which is that system identity. The app does not use a storage account key. That identity has **Storage Blob Data Reader** on the `processed-aircraft` container only.
+The hosted app sets `AZURE_TOKEN_CREDENTIALS=prod`. azure-identity 1.27 then uses only environment, workload-identity, and managed-identity credentials. No `AZURE_CLIENT_ID` is set, so the token request uses the system-assigned identity rather than the user-assigned pull identity. A token taken inside the running container matched that system identity. The app does not use a storage account key. That identity has **Storage Blob Data Reader** on the `processed-aircraft` container only.
 
 ### Local container test without putting secrets in the image
 
@@ -282,14 +282,14 @@ az consumption budget list --resource-group rg-skysafe-dev
 If the hosted dashboard should be removed, delete only the resources created for this host. Delete the role assignments before the identities. Do not delete the Function App identity's existing Storage Blob Data Contributor assignment.
 
 ```powershell
-az role assignment delete --assignee ffc251d9-3ac0-4029-a6cb-e8ba72c0848f --role "Storage Blob Data Reader" --scope /subscriptions/c1c601c6-f736-40a1-a788-d040c2e96489/resourceGroups/rg-skysafe-dev/providers/Microsoft.Storage/storageAccounts/stskysafedev/blobServices/default/containers/processed-aircraft
-az role assignment delete --assignee f4e076a4-ffbf-47b8-bab8-08c1dec82734 --role AcrPull --scope /subscriptions/c1c601c6-f736-40a1-a788-d040c2e96489/resourceGroups/rg-skysafe-dev/providers/Microsoft.ContainerRegistry/registries/acrskysafedev
+az role assignment delete --assignee <system-identity-principal-id> --role "Storage Blob Data Reader" --scope "/subscriptions/<subscription-id>/resourceGroups/rg-skysafe-dev/providers/Microsoft.Storage/storageAccounts/stskysafedev/blobServices/default/containers/processed-aircraft"
+az role assignment delete --assignee <pull-identity-principal-id> --role AcrPull --scope "/subscriptions/<subscription-id>/resourceGroups/rg-skysafe-dev/providers/Microsoft.ContainerRegistry/registries/acrskysafedev"
 az containerapp delete --resource-group rg-skysafe-dev --name app-skysafe-dashboard --yes
 az containerapp env delete --resource-group rg-skysafe-dev --name env-skysafe-dev --yes
 az identity delete --resource-group rg-skysafe-dev --name id-skysafe-dashboard-pull
 az monitor log-analytics workspace delete --resource-group rg-skysafe-dev --workspace-name workspace-rgskysafedevTYX4 --yes --force
 az acr delete --resource-group rg-skysafe-dev --name acrskysafedev --yes
-az ad app delete --id c03f6280-5bd4-43a1-b34d-4c04e45c64e8
+az ad app delete --id <entra-app-id>
 ```
 
 Do not delete `rg-skysafe-dev`, `stskysafedev`, `func-skysafe-rrajimon`, `current.json`, or `aircraft.parquet`.

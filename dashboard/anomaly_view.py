@@ -194,7 +194,7 @@ def _show_held_out(table: pd.DataFrame, metadata: dict, model_name: str) -> None
         st.metric("Rows after the held-out window", f"{summary['rows_after_window']:,}", border=True)
     st.caption(
         f"Held-out test window: {format_timestamp(summary['test_start'])} through {format_timestamp(summary['test_end'])}. "
-        f"Snapshots in that window: {summary['window_rows']}. "
+        f"Observations in that window: {summary['window_rows']}. "
         "The held-out flag count uses only model-eligible rows inside this saved window. "
         "The December 15, 2026 experiment is written in docs/anomaly_evaluation.md. "
         "A loaded table that has grown inside or beyond that window will show different held-out counts here."

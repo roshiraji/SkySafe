@@ -1,6 +1,6 @@
 # Incremental processing
 
-SkySafe's hourly job turns saved OpenSky JSON into the table the dashboard reads. It does not call OpenSky. This document describes the local implementation. It has not been deployed, and it does not write to Azure.
+SkySafe's hourly job turns saved OpenSky JSON into the table the dashboard reads. It does not call OpenSky. The job is running in production. On 16 December 2026, `current.json` named version `20261216T221010228320Z-128d9d53`: 23,130 observations, 7,575 aircraft, and 1,580 committed snapshots. `bootstrap.json` was absent. The legacy `aircraft.parquet` blob was not rewritten.
 
 ## Previous architecture
 
@@ -166,10 +166,10 @@ A previous inventory reported about 1,514 raw snapshots and about 6 MB. That inv
 
 ## Known limitations
 
-- The whole processed table is loaded and written on every run that applies snapshots.
+- The whole processed table is loaded and written on every run that applies snapshots. Partitioned Parquet storage is future work. It is not the current layout.
 - Only the current version and the previous version are kept. Older versions are deleted after a successful commit.
 - A raw blob larger than `PROCESSING_MAX_BYTES` is skipped until the limit is raised or the blob is replaced with a smaller object. It is not marked processed.
-- Malformed JSON is retried on the next run because it is not added to the manifest. While `current.json` is absent, a malformed snapshot also blocks promotion.
+- Malformed JSON is retried on the next run because it is not added to the manifest. Recording a validation result for a malformed snapshot, so later runs do not retry it blindly, is future work. While `current.json` is absent, a malformed snapshot also blocks promotion.
 - A latitude or longitude outside the valid range blocks promotion. The collection box is not used as that check.
 - The local command `python -m processing.aircraft_processor` still rebuilds `data/processed/aircraft.parquet` from `data/raw`. It does not write `current.json` or `bootstrap.json`.
 - Anomaly models and thresholds are unchanged. Processing does not score rows.
@@ -177,11 +177,11 @@ A previous inventory reported about 1,514 raw snapshots and about 6 MB. That inv
 
 ## Deployment
 
-This change does not deploy the Function App, change Azure permissions, schedules, or collection boundaries, or write blobs. The system-assigned identity on `func-skysafe-rrajimon` already has Storage Blob Data Contributor on `raw-aircraft` and `processed-aircraft`. That role covers `bootstrap.json`, `bootstrap/versions/`, `versions/`, `current.json`, and the lease. Do not add another role assignment.
+The Function App is already running this package. Schedules and the Function App identity were not changed for the dashboard deployment. That identity has Storage Blob Data Contributor on `raw-aircraft` and `processed-aircraft`. The role covers `bootstrap.json`, `bootstrap/versions/`, `versions/`, `current.json`, and the lease. Do not add another role assignment.
 
-`PROCESSING_SCHEDULE` is already `0 10 * * * *`. Publishing the package starts the hourly timer. There is no separate enable switch.
+`PROCESSING_SCHEDULE` is `0 10 * * * *`. Do not publish again unless a code change is approved.
 
-When a publish is approved, stage and publish from `azure_functions`:
+Do not run this publish unless a code change is approved:
 
 ```powershell
 cd C:\Cursor-Git\SkySafe\azure_functions
@@ -189,7 +189,7 @@ cd C:\Cursor-Git\SkySafe\azure_functions
 func azure functionapp publish func-skysafe-rrajimon --build remote
 ```
 
-Confirm the legacy blob is unchanged and that `current.json` is still absent. After the first minute-10 run, `bootstrap.json` may exist. `current.json` should still be absent.
+Promotion has completed. `current.json` is present, and `bootstrap.json` is not. The legacy blob was not rewritten. A read-only check is:
 
 ```powershell
 az storage blob list --account-name stskysafedev --container-name processed-aircraft --auth-mode login --query "[].{name:name, bytes:properties.contentLength, modified:properties.lastModified}" -o table

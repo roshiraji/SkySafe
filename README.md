@@ -1,6 +1,6 @@
 # SkySafe
 
-SkySafe ingests aircraft state vectors from the [OpenSky Network](https://opensky-network.org/) REST API for a configurable geographic bounding box, cleans those snapshots, and displays the saved results. The default box is Palm Beach County, Florida. A timer function in Azure uploads raw snapshots to Blob Storage. A second timer function, implemented locally and not yet published, applies new snapshots to a versioned processed dataset. The design is in `docs/incremental_processing.md`.
+SkySafe ingests aircraft state vectors from the [OpenSky Network](https://opensky-network.org/) REST API for a configurable geographic bounding box, cleans those snapshots, and displays the saved results. The default box is Palm Beach County, Florida. Two timer functions are running in Azure. Ingestion uploads raw snapshots to Blob Storage. Processing applies new snapshots to a versioned dataset and publishes `current.json`. The design is in `docs/incremental_processing.md`. The Streamlit dashboard also runs as a container app. Hosting details are in `docs/dashboard_container.md`.
 
 Anomaly screens run locally on the saved table. They are experimental and are not an aviation safety system. Processing converts units and calculates changes between saved observations. It does not label aircraft or predict outcomes.
 
@@ -30,7 +30,7 @@ SkySafe/
 │   └── anomaly_view.py
 ├── models/anomaly/     # local trained models; generated files are not committed
 ├── reports/            # generated EDA and anomaly reports; not committed
-├── azure_functions/     # ingestion is published; processing is not yet
+├── azure_functions/     # ingestion and processing are published
 │   ├── function_app.py
 │   ├── ingest_job.py
 │   ├── blob_upload.py
@@ -42,7 +42,9 @@ SkySafe/
 │   ├── stage_package.ps1
 │   └── .venv/                    # local Python 3.12 environment; not committed
 ├── docs/
-│   └── anomaly_evaluation.md  # December 15, 2026 experiment record
+│   ├── anomaly_evaluation.md      # December 15, 2026 experiment record
+│   ├── incremental_processing.md  # committed dataset design
+│   └── dashboard_container.md     # Container Apps host
 ├── tests/
 ├── .env                # local only; not committed
 ├── .env.example
@@ -50,6 +52,53 @@ SkySafe/
 ├── requirements.txt
 └── README.md
 ```
+
+## Architecture
+
+```mermaid
+flowchart LR
+  opensky[OpenSky]
+  ingest[Ingest every 30 minutes]
+  raw[raw-aircraft]
+  process[Process at minute 10]
+  version[Committed Parquet version]
+  pointer[current.json]
+  models[Frozen Isolation Forest models]
+  page[Streamlit dashboard]
+  host[Container App]
+
+  opensky --> ingest --> raw --> process --> version --> pointer --> page
+  models --> page
+  page --> host
+```
+
+Ingestion and processing run in the existing Function App. The dashboard reads only the committed processed container. The container image does not include raw snapshots, the processed Parquet file, or credentials.
+
+## Quick start
+
+Use this path for a local demonstration. It does not call OpenSky or Azure.
+
+From the repository root, after the setup below:
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run dashboard/app.py
+```
+
+Open http://localhost:8501. The sidebar defaults to Local Parquet and Eastern Time. Stop the server with Ctrl+C.
+
+`data/processed/aircraft.parquet` and `models/anomaly/*.joblib` are not in Git. Without the Parquet file, the local page has no table. Without the model files, Anomaly Analysis still shows the rule screens and says the model is unavailable.
+
+## Current status
+
+Checked on 16 December 2026. The committed dataset is the version named by `current.json`, `20261216T221010228320Z-128d9d53`.
+
+| Item | Result |
+| --- | --- |
+| Observations | 23,130 |
+| Aircraft | 7,575 |
+| Committed snapshots | 1,580 |
+| Automated tests | 153 passing |
+| Hosted dashboard | Container revision healthy. Signed-in verification awaits FAU administrator consent. |
 
 ## Setup
 
@@ -188,13 +237,13 @@ The same launch works without activating the environment first:
 
 Streamlit opens http://localhost:8501. Stop it with Ctrl+C.
 
-The container image in `Dockerfile` is a separate way to run this same page. It sets `SKYSAFE_DATA_SOURCE=azure` and does not change the local command above. Build, local checks, and the proposed Container Apps commands are in `docs/dashboard_container.md`. That document does not create Azure resources.
+The container image in `Dockerfile` is the hosted copy of this page. It sets `SKYSAFE_DATA_SOURCE=azure` and does not change the local command above. The Container Apps host is recorded in `docs/dashboard_container.md`. The revision is healthy. Signed-in use of that host awaits FAU administrator consent.
 
 If Azure mode says credentials are unavailable, run `az login` again and click **Refresh Data**. A permission message means the signed-in account needs Storage Blob Data Reader on `processed-aircraft`. A missing-blob message means neither `current.json` nor the legacy `aircraft.parquet` blob is available. A corrupt-file message means the download succeeded and the bytes were not a Parquet table. If `current.json` is present but unreadable, the page reports that and does not open the legacy blob. The local file missing message stays on Local Parquet and does not imply an Azure failure.
 
 ## Azure Functions ingestion
 
-The timer function is a separate program from the Streamlit dashboard. After publication it would call the same OpenSky client, keep the API JSON unchanged, and upload a new blob. It does not run anomaly detection, and this repository does not deploy the dashboard.
+The timer functions are a separate program from the Streamlit dashboard. Ingestion calls the same OpenSky client, keeps the API JSON unchanged, and uploads a new blob. Processing reads those blobs and publishes the committed dataset. Neither function runs anomaly detection. The dashboard is hosted separately as a container app.
 
 ### What has been verified
 
@@ -202,10 +251,10 @@ Three different checks are easy to mix up:
 
 | Check | Result |
 | --- | --- |
-| Automated tests | 72 pytest tests passed. OpenSky and Blob Storage are mocked. These tests do not call the network. |
+| Automated tests | 153 pytest tests passed. OpenSky and Blob Storage are mocked. These tests do not call the network. |
 | Local ingestion | Succeeded with Azure Functions Core Tools 4.16.0, the Python 3.12 virtual environment in `azure_functions/.venv`, and Azurite. A manual trigger of `ingest_opensky_states` retrieved 4 state vectors. Blob Storage returned HTTP 201 for `states_20261114T005615733086Z.json`. |
 | Cloud ingestion | Published to `func-skysafe-rrajimon`. The timer fired at 01:30:00 UTC on 14 November 2026 and wrote `states_20261114T013000044556Z.json` to `raw-aircraft`. The deployed schedule is `0 */30 * * * *`. |
-| Cloud processing | Incremental processing is implemented and tested locally. It has not been published. The legacy `aircraft.parquet` blob is left in place. See `docs/incremental_processing.md`. |
+| Cloud processing | Published and running. On 16 December 2026, `current.json` named 23,130 observations, 7,575 aircraft, and 1,580 committed snapshots. The legacy `aircraft.parquet` blob was left in place. See `docs/incremental_processing.md`. |
 
 ### Architecture
 
@@ -216,14 +265,14 @@ OPENSKY_SCHEDULE (deployed: every 30 minutes, UTC)
     -> original JSON, named states_YYYYMMDDTHHMMSSffffffZ.json
     -> Blob container raw-aircraft on stskysafedev
 
-PROCESSING_SCHEDULE (not published yet: minute 10 of every hour, UTC)
+PROCESSING_SCHEDULE (deployed: minute 10 of every hour, UTC)
     -> process_aircraft_snapshots
-    -> read states_*.json from raw-aircraft
+    -> read new states_*.json from raw-aircraft
     -> same cleaning and movement calculations as the local processor
-    -> Blob aircraft.parquet in processed-aircraft
+    -> versions/<version-id>/aircraft.parquet and current.json in processed-aircraft
 ```
 
-`function_app.py` registers two Python v2 timer triggers. Ingestion uses `OPENSKY_SCHEDULE`. The running Function App is set to `0 */30 * * * *`. Processing uses `PROCESSING_SCHEDULE`, intended to be `0 10 * * * *`. Both use `run_on_startup=false`, so starting the host does not call OpenSky or rebuild Parquet. `ingest_job.py` performs one fetch and one upload. `blob_upload.py` writes the JSON snapshot. `process_job.py` reads stored JSON only.
+`function_app.py` registers two Python v2 timer triggers. Ingestion uses `OPENSKY_SCHEDULE`, set to `0 */30 * * * *`. Processing uses `PROCESSING_SCHEDULE`, set to `0 10 * * * *`. Both use `run_on_startup=false`, so starting the host does not call OpenSky or rebuild Parquet. `ingest_job.py` performs one fetch and one upload. `blob_upload.py` writes the JSON snapshot. `process_job.py` reads stored JSON only.
 
 Azure publishes only the `azure_functions/` folder. Local `func start` imports `../src`. Before a publish, `stage_package.ps1` copies `src/ingestion/opensky_client.py` and `src/processing/aircraft_processor.py` into `azure_functions/vendor/src`. That copy is gitignored and is what the cloud package imports. `.funcignore` keeps the local virtual environment, `local.settings.json`, and the staging script out of the package.
 
@@ -330,13 +379,11 @@ The confirmed blob from the local integration test is `states_20261114T005615733
 
 ### Cloud deployment status and next steps
 
-The Function App `func-skysafe-rrajimon` is already running ingestion on Linux Flex Consumption, 512 MB, Canada Central. Its schedule is `0 */30 * * * *`, about 48 short runs per day. Leave that setting in place. Processing has not been published.
-
-The next publish, when you approve it, adds `process_aircraft_snapshots` to the same app. It does not create another Function App or storage account. Set `PROCESSING_SCHEDULE` and `AZURE_PROCESSED_CONTAINER`, and grant the managed identity access to `processed-aircraft`, before that publish. A timer whose schedule setting is missing can prevent the host from indexing the ingestion function too.
+The Function App `func-skysafe-rrajimon` is running ingestion and processing on Linux Flex Consumption, 512 MB, Canada Central. Ingestion stays on `0 */30 * * * *`, about 48 short runs per day. Processing stays on `0 10 * * * *`. Leave both settings in place. Do not publish again unless a code change is approved.
 
 Flex Consumption bills for executions and memory time. Adding one processing run per hour keeps the workload small, and it is not free. Use the existing app's Monitor page and cost analysis. Do not add another Application Insights resource unless you decide you need it.
 
-Before publishing, confirm the subscription, the Function App, Python 3.10, 3.11, or 3.12 on the app, the managed identity, and the app settings:
+Before another publish, confirm the subscription, the Function App, Python 3.10, 3.11, or 3.12 on the app, the managed identity, and the app settings:
 
 ```powershell
 az account show --query "{name:name, id:id}" -o table
@@ -345,7 +392,7 @@ az functionapp identity show --resource-group rg-skysafe-dev --name func-skysafe
 az functionapp config appsettings list --resource-group rg-skysafe-dev --name func-skysafe-rrajimon --query "[].name" -o tsv
 ```
 
-The system-assigned identity already has **Storage Blob Data Contributor** on `raw-aircraft`. Before publishing processing, grant the same role on `processed-aircraft`. Replace `<principal-id>` and `<subscription-id>` with the values from the commands above.
+The system-assigned identity has **Storage Blob Data Contributor** on `raw-aircraft` and on `processed-aircraft`. Do not add another role for the dashboard. The dashboard identity is separate and has only Storage Blob Data Reader on `processed-aircraft`. Replace `<principal-id>` and `<subscription-id>` with values from the commands above if a role ever has to be recreated:
 
 ```powershell
 az role assignment create --assignee <principal-id> --role "Storage Blob Data Contributor" --scope "/subscriptions/<subscription-id>/resourceGroups/rg-skysafe-dev/providers/Microsoft.Storage/storageAccounts/stskysafedev/blobServices/default/containers/processed-aircraft"
@@ -386,7 +433,7 @@ Rows without an ICAO24 are dropped. Observations are ordered by ICAO24 and posit
 | Timer | Setting | Meaning |
 | --- | --- | --- |
 | `ingest_opensky_states` | `OPENSKY_SCHEDULE=0 */30 * * * *` | Second 0, every 30 minutes, UTC. This is the setting on the Function App. |
-| `process_aircraft_snapshots` | `PROCESSING_SCHEDULE=0 10 * * * *` | Second 0, minute 10, every hour, UTC. Not published yet. |
+| `process_aircraft_snapshots` | `PROCESSING_SCHEDULE=0 10 * * * *` | Second 0, minute 10, every hour, UTC. This is the setting on the Function App. |
 
 A snapshot taken at 00:30 UTC is included in the 01:10 UTC run. A snapshot taken at 01:00 UTC is included in that same run when it fits the per-run budget. A larger backlog continues on the next hour.
 
@@ -417,30 +464,35 @@ Run the suite with:
 | --- | --- |
 | `AZURE_STORAGE_ACCOUNT_NAME` | `stskysafedev`. Already set for ingestion. |
 | `AZURE_RAW_CONTAINER` | `raw-aircraft`. Already set. |
-| `AZURE_PROCESSED_CONTAINER` | `processed-aircraft`. Add this before publishing the processor. |
-| `PROCESSING_SCHEDULE` | `0 10 * * * *`. Add this before publishing. A missing schedule setting can stop the Function App from indexing `ingest_opensky_states` as well. |
+| `AZURE_PROCESSED_CONTAINER` | `processed-aircraft`. Set on the Function App. |
+| `PROCESSING_SCHEDULE` | `0 10 * * * *`. Set on the Function App. A missing schedule setting can stop the Function App from indexing `ingest_opensky_states` as well. |
 
-The managed identity already has **Storage Blob Data Contributor** on `raw-aircraft`. Processing also needs **Storage Blob Data Contributor** on `processed-aircraft`, so it can write versioned files, `current.json`, and the lock blob. Do not grant that role until you approve the cloud change. Host storage remains the separate account `rgskysafedev819c` through `AzureWebJobsStorage`. Do not point that setting at the aircraft containers.
+The managed identity has **Storage Blob Data Contributor** on `raw-aircraft` and on `processed-aircraft`, so it can write versioned files, `current.json`, and the lock blob. Host storage remains the separate account `rgskysafedev819c` through `AzureWebJobsStorage`. Do not point that setting at the aircraft containers.
 
 `pandas==3.1.1` and `pyarrow==26.0.1` are in `azure_functions/requirements.txt`. Both provide Python 3.12 wheels. Install them in `azure_functions\.venv`, not in the repository-root environment when that environment is Python 3.13 or newer. `azure-functions==1.26.0` still requires Python 3.10, 3.11, or 3.12.
 
-### Verify the processed blob after a future publish
+### Verify the processed blob
 
 ```powershell
 az storage blob list --account-name stskysafedev --container-name processed-aircraft --auth-mode login --query "[].{name:name, modified:properties.lastModified}" -o table
 ```
 
-A bootstrap run logs the checkpoint id and how many snapshots remain pending. `current.json` is absent during that catch-up, and `aircraft.parquet` remains the legacy blob. A promotion log says bootstrap validation passed. After that, the committed name is `current.json`.
+`current.json` is the committed pointer. During an earlier catch-up it was withheld, and the dashboard read the legacy `aircraft.parquet` blob. Promotion has completed. `aircraft.parquet` remains the untouched legacy file. A later run that fails before updating `current.json` leaves the previous committed version in place.
 
 ### Known limitations
 
 Ingestion every 30 minutes does not produce the one-minute history the vertical-rate calculation expects. `calculated_vertical_rate_fpm` is present only when two positions for the same aircraft are more than 0 seconds apart and at most 60 seconds apart. Consecutive cloud snapshots are normally 30 minutes apart, so that column is usually empty. `altitude_change_ft` and `speed_change_knots` are still the difference between the two saved points. That difference is not a continuous flight. The anomaly models do not turn that gap into a vertical rate. The dashboard still splits history charts at gaps longer than 30 minutes.
 
-Incremental processing still reads and rewrites the consolidated Parquet file. It is not a partitioned data lake. Two runs cannot write at once. During bootstrap, a failed run leaves `aircraft.parquet` readable because `current.json` is not created. After promotion, a run that fails before updating `current.json` leaves the previous version in place. The current version and the one before it are retained. Details, the catch-up duration, monitoring, and rollback commands are in `docs/incremental_processing.md`.
+Incremental processing still reads and rewrites one consolidated Parquet file. Two runs cannot write at once. A run that fails before updating `current.json` leaves the previous committed version in place. The current version and the one before it are retained. Details, monitoring, and rollback commands are in `docs/incremental_processing.md`.
+
+### Future improvements
+
+- Validate a malformed raw snapshot and record that result, instead of leaving the snapshot out of the manifest and retrying it on every later run.
+- Store the processed table as partitioned Parquet so an hourly run does not read and rewrite the whole consolidated file.
 
 ## Hybrid anomaly detection
 
-SkySafe screens saved rows with rules and with two Isolation Forest models. The screens run locally. They are not deployed with the Azure Functions, and they do not call OpenSky. Thresholds are experimental values chosen for this dataset. They are not aviation safety standards.
+SkySafe screens saved rows with rules and with two Isolation Forest models. The screens run in the local dashboard and in the hosted container. They are not part of the Azure Functions, and they do not call OpenSky. Thresholds are experimental values chosen for this dataset. They are not aviation safety standards. The models were not retrained for the 16 December dataset.
 
 ### Rules
 
