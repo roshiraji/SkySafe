@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ import pandas as pd
 import pytest
 from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.identity import CredentialUnavailableError
+from azure.storage.blob._shared.response_handlers import process_storage_error
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -66,10 +68,43 @@ class FakeService:
         if self.blobs is not None and blob in self.blobs:
             return self.blobs[blob]
         if blob in self.missing:
-            error = ResourceNotFoundError(message="missing")
-            error.error_code = "BlobNotFound"
-            return FakeBlob(error=error)
+            return FakeBlob(error=sdk_blob_not_found())
         return self.blob
+
+
+class _BlobErrorResponse:
+    """Empty-body 404 matching a live ``get_blob_properties`` miss.
+
+    The storage service returns ``x-ms-error-code`` and no JSON body.
+    ``process_storage_error`` then sets ``error_code`` and leaves ``error`` as None.
+    """
+
+    def __init__(self, code: str = "BlobNotFound") -> None:
+        self.status_code = 404
+        self.reason = "The specified blob does not exist."
+        self.headers = {"x-ms-error-code": code}
+        self.content_type = None
+
+    def text(self, encoding=None):
+        del encoding
+        return ""
+
+    def read(self):
+        return b""
+
+
+def sdk_blob_not_found() -> ResourceNotFoundError:
+    """Raise and return the exception the Azure SDK raises for a missing blob."""
+
+    raw = ResourceNotFoundError(
+        message="Operation returned an invalid status 'The specified blob does not exist.'",
+        response=_BlobErrorResponse(),
+    )
+    try:
+        process_storage_error(raw)
+    except ResourceNotFoundError as exc:
+        return exc
+    raise AssertionError("process_storage_error did not raise ResourceNotFoundError")
 
 
 def _parquet_bytes(frame: pd.DataFrame) -> bytes:
@@ -125,6 +160,39 @@ def test_bootstrap_checkpoint_is_invisible_to_dashboard_and_training_loader() ->
     assert "bootstrap.json" in trainer
 
 
+def test_absent_current_json_uses_legacy_parquet_for_sdk_blob_not_found(caplog) -> None:
+    missing = sdk_blob_not_found()
+    assert missing.status_code == 404
+    assert missing.error is None
+    assert missing.error_code == "BlobNotFound"
+    assert missing.response.headers["x-ms-error-code"] == "BlobNotFound"
+
+    content = _parquet_bytes(_sample_frame())
+    service = FakeService(
+        FakeBlob(content),
+        blobs={
+            "bootstrap.json": FakeBlob(
+                b'{"schema": 1, "parquet_blob": "bootstrap/versions/v1/aircraft.parquet"}\n'
+            ),
+            "aircraft.parquet": FakeBlob(content),
+        },
+        missing={"current.json"},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="skysafe.dashboard"):
+        downloaded, _modified, blob_name = azure_data.download_committed_dataset(
+            service_client=service,
+            account_name="stskysafedev",
+            container_name="processed-aircraft",
+        )
+
+    assert blob_name == "aircraft.parquet"
+    assert downloaded == content
+    assert service.names == ["current.json", "aircraft.parquet"]
+    assert "bootstrap.json" not in service.names
+    assert "read failed" not in caplog.text
+
+
 def test_download_reads_the_processed_blob_and_parses_parquet() -> None:
     content = _parquet_bytes(_sample_frame())
     blob = FakeBlob(content)
@@ -153,17 +221,18 @@ def test_local_and_azure_frames_share_dashboard_columns() -> None:
     assert azure_frame["altitude_ft"].iloc[1] == pytest.approx(1100.0)
 
 
-def test_missing_blob_reports_the_processed_path() -> None:
-    error = ResourceNotFoundError(message="missing")
-    error.error_code = "BlobNotFound"
-    service = FakeService(FakeBlob(error=error))
+def test_missing_blob_reports_the_processed_path(caplog) -> None:
+    service = FakeService(FakeBlob(error=sdk_blob_not_found()))
 
-    with pytest.raises(AzureDataError, match="aircraft.parquet was not found"):
-        azure_data.download_aircraft_parquet(
-            service_client=service,
-            account_name="stskysafedev",
-            container_name="processed-aircraft",
-        )
+    with caplog.at_level(logging.WARNING, logger="skysafe.dashboard"):
+        with pytest.raises(AzureDataError, match="aircraft.parquet was not found"):
+            azure_data.download_aircraft_parquet(
+                service_client=service,
+                account_name="stskysafedev",
+                container_name="processed-aircraft",
+            )
+
+    assert caplog.text.count("read failed") == 1
 
 
 def test_missing_container_is_named() -> None:

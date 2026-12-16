@@ -137,15 +137,17 @@ def _download_named(client, account: str, container: str, blob_name: str, *, mis
             blob_name=blob_name,
         ) from exc
     except ResourceNotFoundError as exc:
-        _log_failure(exc)
         code = _error_code(exc)
+        # A missing current.json is the bootstrap state. The legacy blob is the
+        # dataset until promotion, so this 404 is not a failed read.
+        if missing_ok and code == "BlobNotFound":
+            return None
+        _log_failure(exc)
         if code == "ContainerNotFound":
             raise AzureDataError(
                 f"Container {container} was not found in storage account {account}.",
                 blob_name=blob_name,
             ) from exc
-        if missing_ok and code == "BlobNotFound":
-            return None
         raise AzureDataError(
             f"{blob_name} was not found in {account}/{container}.",
             blob_name=blob_name,
@@ -203,9 +205,23 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def _error_code(exc: HttpResponseError) -> str:
+    """Return the storage error code from a BlobNotFound-style response.
+
+    ``get_blob_properties`` uses a request whose 404 body is empty, so
+    ``exc.error`` is None. The SDK copies ``x-ms-error-code`` onto
+    ``error_code`` after parsing that response. The header remains the source
+    when that attribute was not set.
+    """
+
     code = getattr(exc, "error_code", None)
     if code:
-        return str(code)
+        return str(getattr(code, "value", code))
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        header = headers.get("x-ms-error-code")
+        if header:
+            return str(header)
     error = getattr(exc, "error", None)
     nested = getattr(error, "code", None)
     return str(nested or "")
