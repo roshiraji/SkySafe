@@ -125,6 +125,27 @@ The 0.5% and 2% rows reuse the validation quantiles. They were not used to choos
 | B | 1% (frozen) | 0.09181095356281012 | 18 / 2,743 | 0.656% |
 | B | 2% | 0.07408653253340562 | 53 / 2,743 | 1.932% |
 
+## Rule definitions
+
+Rules read processed units. A value equal to a threshold is not flagged. These thresholds are experimental screens for this county sample. They are not aviation standards. The Azure Functions do not apply them. The dashboard does.
+
+| Rule | Category | Screen |
+| --- | --- | --- |
+| Reported vertical rate above +6000 ft/min | Unusual measurement | `vertical_rate_fpm > 6000` |
+| Reported vertical rate below −6000 ft/min | Unusual measurement | `vertical_rate_fpm < -6000` |
+| Ground speed above 700 knots | Unusual measurement | `speed_knots > 700` |
+| Airborne altitude above 50,000 feet | Unusual measurement | airborne and `altitude_ft > 50000` |
+| On-ground altitude above 5,000 feet | Data quality | on ground and `altitude_ft > 5000` |
+| On-ground speed above 100 knots | Data quality | on ground and `speed_knots > 100` |
+| Position age above 300 seconds | Data quality | `position_age_seconds > 300` |
+| Invalid coordinates | Data quality | non-finite, outside Earth range, or exactly 0, 0 |
+| Outside the Palm Beach box | Data quality | valid coordinates outside the configured box |
+| Negative ground speed | Data quality | `speed_knots < 0` |
+| Invalid or inconsistent timestamps | Data quality | unreadable clock, or position time after the snapshot |
+| Duplicate ICAO24 and snapshot time | Data quality | more than one row for the same aircraft and snapshot |
+
+A small negative barometric altitude near sea level is not flagged. Missing altitude on a row marked on the ground is tracked as a missing measurement and is not an anomaly flag. One observation can carry more than one flag.
+
 ## Rule screens on the same file
 
 193 individual flags, each on a different observation. Equality with a threshold is not a flag.
