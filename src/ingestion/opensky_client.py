@@ -4,7 +4,7 @@ Retrieves live state vectors inside a configurable bounding box (Palm Beach
 County, Florida by default), authenticates with OAuth2 client credentials
 from the environment, and stores each raw JSON response on disk.
 
-Anomaly detection is intentionally not implemented.
+This client stores raw snapshots. It does not score anomalies.
 """
 
 from __future__ import annotations

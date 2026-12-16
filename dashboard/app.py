@@ -1,13 +1,14 @@
 """SkySafe dashboard.
 
 Reads the processed aircraft Parquet file and shows saved observations.
-Anomaly detection is not implemented. This view does not label aircraft
-or predict outcomes.
+Anomaly screens are experimental ranks of saved rows. They do not label an
+aircraft as being in an emergency, and this view is not live tracking.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -26,6 +27,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from dashboard import azure_data  # noqa: E402
 from ingestion.opensky_client import (  # noqa: E402
+    DEFAULT_BOUNDING_BOX,
     OpenSkyConfig,
     OpenSkyConfigError,
     latest_raw_path,
@@ -38,12 +40,10 @@ AZURE_SOURCE = "Azure Blob Storage"
 DATA_CACHE_TTL = "5m"
 TRACK_GAP_MINUTES = 30
 TRACK_GAP_SECONDS = TRACK_GAP_MINUTES * 60
-# st.map sizes zoom for one 256px tile. On a wide page that view reaches
-# Fort Myers and Naples even though every saved position is in Palm Beach
-# County. This camera stays on the monitored box.
-MAP_CENTER_LATITUDE = 26.7
-MAP_CENTER_LONGITUDE = -80.2
-MAP_ZOOM = 9.5
+# The map element is a fixed size so a wide page does not stretch the same
+# zoom across extra longitude. The camera is fitted to the monitored box.
+MAP_PIXEL_WIDTH = 760
+MAP_PIXEL_HEIGHT = 560
 MARKER_COLOR = [11, 58, 130, 230]
 MARKER_OUTLINE = [255, 255, 255, 255]
 
@@ -211,6 +211,43 @@ def latest_timestamp(frame: pd.DataFrame) -> pd.Timestamp | None:
     return pd.Timestamp(stamps.max())
 
 
+def snapshot_timestamps(frame: pd.DataFrame) -> pd.Series:
+    """Return the collection time for each row, not the aircraft position time.
+
+    ``observed_at`` is the processed snapshot clock. ``time`` is the same
+    instant as a Unix second. ``position_at`` is intentionally not used.
+    """
+
+    if "observed_at" in frame.columns and pd.to_datetime(frame["observed_at"], utc=True, errors="coerce").notna().any():
+        return pd.to_datetime(frame["observed_at"], utc=True, errors="coerce")
+    if "time" in frame.columns and pd.to_numeric(frame["time"], errors="coerce").notna().any():
+        return pd.to_datetime(pd.to_numeric(frame["time"], errors="coerce"), unit="s", utc=True, errors="coerce")
+    return pd.Series(pd.NaT, index=frame.index, dtype="datetime64[ns, UTC]")
+
+
+def latest_snapshot_positions(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return positions from the newest processed snapshot only."""
+
+    stamps = snapshot_timestamps(frame)
+    if not stamps.notna().any():
+        return frame.iloc[0:0].copy()
+    latest = stamps.max()
+    return latest_known_positions(frame.loc[stamps.eq(latest)].copy())
+
+
+def filter_snapshot_dates(frame: pd.DataFrame, start_date: object, end_date: object) -> pd.DataFrame:
+    """Keep rows whose snapshot date falls in the inclusive UTC date range."""
+
+    stamps = snapshot_timestamps(frame)
+    if not stamps.notna().any():
+        return frame.iloc[0:0].copy()
+    start = pd.Timestamp(start_date).tz_localize("UTC") if pd.Timestamp(start_date).tzinfo is None else pd.Timestamp(start_date).tz_convert("UTC")
+    end = pd.Timestamp(end_date).tz_localize("UTC") if pd.Timestamp(end_date).tzinfo is None else pd.Timestamp(end_date).tz_convert("UTC")
+    start = start.normalize()
+    end = end.normalize() + pd.Timedelta(days=1)
+    return frame.loc[stamps.ge(start) & stamps.lt(end)].copy()
+
+
 def latest_known_positions(frame: pd.DataFrame) -> pd.DataFrame:
     """Return one map point per aircraft: its newest usable position.
 
@@ -292,33 +329,93 @@ def map_marker_frame(positions: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(markers, columns=columns)
 
 
+def map_view_state(box: object | None = None) -> pdk.ViewState:
+    """Center the camera on the monitored box and choose a zoom that contains it.
+
+    Deck.gl positions are ``[longitude, latitude]``. The zoom is calculated for
+    ``MAP_PIXEL_WIDTH`` by ``MAP_PIXEL_HEIGHT``, which is also the chart size.
+    A stretched full-width chart at the old zoom reached west of the collection
+    boundary, where Clewiston is labeled.
+    """
+
+    if box is None:
+        lamin = float(DEFAULT_BOUNDING_BOX["lamin"])
+        lamax = float(DEFAULT_BOUNDING_BOX["lamax"])
+        lomin = float(DEFAULT_BOUNDING_BOX["lomin"])
+        lomax = float(DEFAULT_BOUNDING_BOX["lomax"])
+    else:
+        lamin = float(box.lamin)
+        lamax = float(box.lamax)
+        lomin = float(box.lomin)
+        lomax = float(box.lomax)
+    return pdk.ViewState(
+        latitude=(lamin + lamax) / 2,
+        longitude=(lomin + lomax) / 2,
+        zoom=fit_bounding_zoom(lamin, lamax, lomin, lomax),
+        pitch=0,
+        bearing=0,
+    )
+
+
+def fit_bounding_zoom(lamin: float, lamax: float, lomin: float, lomax: float) -> float:
+    """Return a Web Mercator zoom that keeps the box inside the fixed map size."""
+
+    padding = 28
+    width = max(MAP_PIXEL_WIDTH - 2 * padding, 64)
+    height = max(MAP_PIXEL_HEIGHT - 2 * padding, 64)
+    lon_span = max(lomax - lomin, 1e-6)
+    lat_fraction = abs(_mercator_y(lamax) - _mercator_y(lamin)) / (2 * math.pi)
+    lat_fraction = max(lat_fraction, 1e-9)
+    # Deck.gl and Mapbox use a 512-pixel world at zoom 0. A 256-pixel formula
+    # is one zoom level too close and clips the north, south, and east edges.
+    tile_size = 512
+    zoom_lon = math.log2(360 * width / (tile_size * lon_span))
+    zoom_lat = math.log2(height / (tile_size * lat_fraction))
+    return round(min(zoom_lon, zoom_lat) - 0.08, 2)
+
+
+def bounding_ring(box: object) -> list[list[float]]:
+    """Return the box outline as ``[longitude, latitude]`` corners.
+
+    The order is southwest, southeast, northeast, northwest. These are the
+    configured collection edges. This function does not change them.
+    """
+
+    return [
+        [float(box.lomin), float(box.lamin)],
+        [float(box.lomax), float(box.lamin)],
+        [float(box.lomax), float(box.lamax)],
+        [float(box.lomin), float(box.lamax)],
+    ]
+
+
+def bounding_polygon_layer(box: object) -> pdk.Layer:
+    """Draw the monitored box. Deck.gl reads each corner as longitude, then latitude."""
+
+    return pdk.Layer(
+        "PolygonLayer",
+        data=[{"coordinates": bounding_ring(box)}],
+        get_polygon="coordinates",
+        get_fill_color=[11, 58, 130, 28],
+        get_line_color=[11, 58, 130, 200],
+        stroked=True,
+        filled=True,
+        line_width_min_pixels=2,
+        pickable=False,
+    )
+
+
+def _mercator_y(latitude: float) -> float:
+    radians = math.radians(latitude)
+    return math.log(math.tan(math.pi / 4 + radians / 2))
+
+
 def saved_position_deck(markers: pd.DataFrame, box: object | None = None) -> pdk.Deck:
-    """Map of saved positions, with the camera fixed on Palm Beach County."""
+    """Map of saved positions. The camera frames the monitored box."""
 
     layers: list[pdk.Layer] = []
     if box is not None:
-        layers.append(
-            pdk.Layer(
-                "PolygonLayer",
-                data=[
-                    {
-                        "coordinates": [
-                            [box.lomin, box.lamin],
-                            [box.lomax, box.lamin],
-                            [box.lomax, box.lamax],
-                            [box.lomin, box.lamax],
-                        ]
-                    }
-                ],
-                get_polygon="coordinates",
-                get_fill_color=[11, 58, 130, 28],
-                get_line_color=[11, 58, 130, 200],
-                stroked=True,
-                filled=True,
-                line_width_min_pixels=2,
-                pickable=False,
-            )
-        )
+        layers.append(bounding_polygon_layer(box))
     layers.append(
         pdk.Layer(
             "ScatterplotLayer",
@@ -329,21 +426,15 @@ def saved_position_deck(markers: pd.DataFrame, box: object | None = None) -> pdk
             stroked=True,
             filled=True,
             line_width_min_pixels=1,
-            get_radius=180,
-            radius_min_pixels=8,
-            radius_max_pixels=16,
+            get_radius=90,
+            radius_min_pixels=4,
+            radius_max_pixels=9,
             pickable=True,
         )
     )
     return pdk.Deck(
         layers=layers,
-        initial_view_state=pdk.ViewState(
-            latitude=MAP_CENTER_LATITUDE,
-            longitude=MAP_CENTER_LONGITUDE,
-            zoom=MAP_ZOOM,
-            pitch=0,
-            bearing=0,
-        ),
+        initial_view_state=map_view_state(box),
         map_provider="carto",
         map_style="light",
         tooltip={
@@ -359,7 +450,12 @@ def saved_position_deck(markers: pd.DataFrame, box: object | None = None) -> pdk
 
 
 def aircraft_choices(frame: pd.DataFrame) -> list[tuple[str, str]]:
-    """Build dropdown labels of ``callsign (icao24)`` for each aircraft."""
+    """Build labels of ``callsign (icao24) · N observations``.
+
+    The busiest aircraft is first, so it is the default selection. Ties use
+    the label. Callsign and ICAO24 both stay in the text so the dropdown
+    search can find either one.
+    """
 
     if frame.empty or "icao24" not in frame.columns:
         return []
@@ -370,16 +466,18 @@ def aircraft_choices(frame: pd.DataFrame) -> list[tuple[str, str]]:
     if column is not None:
         working = working.assign(_skysafe_sort_time=_timestamps(working[column]))
         working = working.sort_values("_skysafe_sort_time", kind="mergesort")
-    choices: list[tuple[str, str]] = []
+    choices: list[tuple[str, str, int]] = []
     for icao24, group in working.groupby("icao24", sort=False):
         identity = _clean_text(icao24)
         if not identity:
             continue
         callsign = _latest_callsign(group)
-        label = f"{callsign} ({identity})" if callsign else f"no callsign ({identity})"
-        choices.append((label, identity))
-    choices.sort(key=lambda item: item[0].casefold())
-    return choices
+        name = f"{callsign} ({identity})" if callsign else f"no callsign ({identity})"
+        count = int(len(group))
+        label = f"{name} · {count:,} observations"
+        choices.append((label, identity, count))
+    choices.sort(key=lambda item: (-item[2], item[0].casefold()))
+    return [(label, identity) for label, identity, _count in choices]
 
 
 def aircraft_history(frame: pd.DataFrame, icao24: str) -> pd.DataFrame:
@@ -806,19 +904,15 @@ def main() -> None:
         "Saved OpenSky observations for Palm Beach County. "
         "The sidebar chooses a local Parquet file or the processed blob in Azure. "
         "Markers and charts are stored observations, not a live track. "
-        "Anomaly detection is not implemented."
+        "SkySafe is not a real-time aviation safety system. "
+        "An anomaly score is an experimental rank, not a probability of an emergency."
     )
 
     config, config_error = _load_config()
     if config_error:
         st.warning(f"Configuration error: {config_error}")
-    elif config is not None:
-        _show_bounding_box(config)
 
-    _show_processed_dashboard(config, loaded)
-
-    with st.expander("Latest raw OpenSky snapshot"):
-        _show_raw_snapshot(config, config_error)
+    _show_processed_dashboard(config, loaded, source, config_error)
 
 
 def _show_source_details(loaded: dict[str, object]) -> None:
@@ -835,8 +929,12 @@ def _show_source_details(loaded: dict[str, object]) -> None:
     st.sidebar.write(f"Dashboard loaded: {format_timestamp(loaded.get('loaded_at'))}")
 
 
-def _show_processed_dashboard(config: OpenSkyConfig | None, loaded: dict[str, object]) -> None:
-    st.subheader("Processed observations")
+def _show_processed_dashboard(
+    config: OpenSkyConfig | None,
+    loaded: dict[str, object],
+    source: str,
+    config_error: str | None,
+) -> None:
     frame = loaded.get("frame")
     if not isinstance(frame, pd.DataFrame):
         frame = pd.DataFrame()
@@ -849,9 +947,46 @@ def _show_processed_dashboard(config: OpenSkyConfig | None, loaded: dict[str, ob
 
     now = datetime.now(timezone.utc)
     summary = observation_summary(frame)
+    st.sidebar.write(f"Observations loaded: {summary['observations']:,}")
+    st.sidebar.write(f"Unique aircraft: {summary['unique_aircraft']:,}")
+
+    if not summary["has_icao24"] and not frame.empty:
+        st.warning("This file has no ICAO24 column, so aircraft cannot be counted or selected.")
+    if isinstance(notice, str) and notice:
+        st.info(notice)
+    if frame.empty:
+        return
+
+    overview, history, anomaly, explorer = st.tabs(
+        ["Overview", "Aircraft History", "Anomaly Analysis", "Data Explorer"]
+    )
+    with overview:
+        _show_overview(frame, config, loaded, summary, now)
+    with history:
+        _show_aircraft_history(frame, now)
+    with anomaly:
+        from dashboard.anomaly_view import render_anomaly_section
+
+        # Score the loaded table. This does not train a model.
+        render_anomaly_section(
+            frame,
+            loaded.get("updated_at"),
+            None if config is None else config.bounding_box,
+        )
+    with explorer:
+        _show_data_explorer(frame, config, config_error, source)
+
+
+def _show_overview(
+    frame: pd.DataFrame,
+    config: OpenSkyConfig | None,
+    loaded: dict[str, object],
+    summary: dict[str, object],
+    now: datetime,
+) -> None:
     unique, observations, latest = st.columns(3)
-    unique.metric("Unique aircraft (ICAO24)", f"{summary['unique_aircraft']}")
-    observations.metric("Observations", f"{summary['observations']}")
+    unique.metric("Unique aircraft (ICAO24)", f"{summary['unique_aircraft']:,}")
+    observations.metric("Observations", f"{summary['observations']:,}")
     latest.metric("Latest observation", format_timestamp(summary["latest"]))
     st.info(status_message(summary["latest"], now))
     source_name = str(loaded.get("source") or LOCAL_SOURCE)
@@ -861,50 +996,142 @@ def _show_processed_dashboard(config: OpenSkyConfig | None, loaded: dict[str, ob
         f"Dashboard loaded this copy: {format_timestamp(loaded.get('loaded_at'))}. "
         "Refresh Data reloads the selected source. This page does not follow aircraft live."
     )
-
-    st.sidebar.write(f"Observations loaded: {summary['observations']}")
-    st.sidebar.write(f"Unique aircraft: {summary['unique_aircraft']}")
-
-    if not summary["has_icao24"] and not frame.empty:
-        st.warning("This file has no ICAO24 column, so aircraft cannot be counted or selected.")
-    if isinstance(notice, str) and notice:
-        st.info(notice)
-    if frame.empty:
-        return
-
     _show_map(frame, config)
-    _show_aircraft_history(frame, now)
 
 
 def _show_map(frame: pd.DataFrame, config: OpenSkyConfig | None) -> None:
-    st.subheader("Latest known positions")
-    st.caption(
-        "Each marker is the newest saved position for that aircraft. "
-        f"The view is centered on Palm Beach County at latitude {MAP_CENTER_LATITUDE}, "
-        f"longitude {MAP_CENTER_LONGITUDE}. "
-        "This is not real-time tracking, and positions are not connected into a flight path."
-    )
+    st.subheader("Saved positions")
+    if config is not None:
+        box = config.bounding_box
+        st.caption(
+            f"Collection box: latitude {box.lamin} to {box.lamax}, "
+            f"longitude {box.lomin} to {box.lomax}. "
+            "The camera is fitted to that box. "
+            "Belle Glade is inside the western side of the box. "
+            "Clewiston is west of longitude -80.89 and is outside the collection area. "
+            "Markers are stored positions, not a live track, and they are not connected into a flight path."
+        )
+    else:
+        st.caption(
+            "Markers are stored positions, not a live track, and they are not connected into a flight path."
+        )
     if "latitude" not in frame.columns or "longitude" not in frame.columns:
         st.warning("This file has no latitude and longitude columns, so there is no map.")
         return
 
-    positions = latest_known_positions(frame)
+    mode = st.segmented_control(
+        "Map mode",
+        ["Latest snapshot", "Observation density", "Historical latest positions"],
+        default="Latest snapshot",
+        required=True,
+        key="overview_map_mode",
+    )
+    stamps = snapshot_timestamps(frame)
+    if mode != "Latest snapshot":
+        frame = _apply_overview_dates(frame, stamps)
+        stamps = snapshot_timestamps(frame)
+
+    if mode == "Observation density":
+        _show_density_map(frame, config)
+        return
+    if mode == "Historical latest positions":
+        positions = latest_known_positions(frame)
+        st.caption(
+            "Each marker is the newest saved position in the selected snapshot dates for that aircraft. "
+            "This is historical data, not live tracking."
+        )
+    else:
+        if not stamps.notna().any():
+            st.warning(
+                "This table has no snapshot timestamp in observed_at or time, "
+                "so the latest snapshot cannot be selected without using position time."
+            )
+            return
+        positions = latest_snapshot_positions(frame)
+        latest = snapshot_timestamps(frame).max()
+        st.caption(
+            f"Latest processed snapshot: {format_timestamp(latest)}. "
+            "The snapshot clock is the collection time, not the newest aircraft position time. "
+            "This is not live tracking."
+        )
+
     omitted = missing_coordinate_count(frame)
     if positions.empty:
-        st.warning("No observations have usable latitude and longitude.")
+        st.warning("No observations in this map mode have usable latitude and longitude.")
     else:
         _render_saved_map(positions, None if config is None else config.bounding_box)
-        table_columns = [column for column in LATEST_TABLE_COLUMNS if column in positions.columns]
-        st.dataframe(
-            _display_table(positions, table_columns),
-            width="stretch",
-            hide_index=True,
-        )
+        st.caption(f"{len(positions):,} positions are drawn. The table and CSV export are on Data Explorer.")
     if omitted:
         st.caption(
-            f"{omitted} observations were left off the map because latitude or longitude "
+            f"{omitted} observations in this view were left off the map because latitude or longitude "
             "was missing or invalid."
         )
+
+
+def _apply_overview_dates(frame: pd.DataFrame, stamps: pd.Series) -> pd.DataFrame:
+    valid = stamps.dropna()
+    if valid.empty:
+        return frame
+    start_default = valid.min().date()
+    end_default = valid.max().date()
+    selected = st.date_input(
+        "Snapshot dates",
+        value=(end_default, end_default),
+        min_value=start_default,
+        max_value=end_default,
+        key="overview_snapshot_dates",
+        help="Filters by the snapshot collection date in UTC. The default is the latest date.",
+    )
+    if isinstance(selected, tuple) and len(selected) == 2:
+        return filter_snapshot_dates(frame, selected[0], selected[1])
+    if not isinstance(selected, tuple):
+        return filter_snapshot_dates(frame, selected, selected)
+    return frame
+
+
+def _show_density_map(frame: pd.DataFrame, config: OpenSkyConfig | None) -> None:
+    st.caption(
+        "Hexes count saved positions in the selected snapshot dates. "
+        "A darker hex has more stored observations. This is not live traffic density."
+    )
+    points = frame.dropna(subset=["latitude", "longitude"]).copy() if {"latitude", "longitude"}.issubset(frame.columns) else frame.iloc[0:0]
+    if not points.empty:
+        usable = points["latitude"].between(-90, 90) & points["longitude"].between(-180, 180)
+        points = points.loc[usable, ["latitude", "longitude"]]
+    if points.empty:
+        st.warning("No observations in the selected dates have usable coordinates.")
+        return
+    layers: list[pdk.Layer] = []
+    if config is not None:
+        layers.append(bounding_polygon_layer(config.bounding_box))
+    layers.append(
+        pdk.Layer(
+            "HexagonLayer",
+            data=points,
+            get_position="[longitude, latitude]",
+            radius=900,
+            extruded=False,
+            pickable=True,
+            coverage=0.9,
+            auto_highlight=True,
+        )
+    )
+    deck = pdk.Deck(
+        layers=layers,
+        initial_view_state=map_view_state(None if config is None else config.bounding_box),
+        map_provider="carto",
+        map_style="light",
+        tooltip={"text": "Saved observations: {elevationValue}"},
+    )
+    st.pydeck_chart(
+        deck,
+        height=MAP_PIXEL_HEIGHT,
+        width=MAP_PIXEL_WIDTH,
+        alt="Historical density of saved aircraft positions",
+    )
+    st.caption(f"{len(points)} saved positions are included in the density grid.")
+    if config is not None:
+        st.caption("The monitored box is the same Palm Beach bounding box used for collection.")
 
 
 def _show_aircraft_history(frame: pd.DataFrame, now: datetime) -> None:
@@ -918,7 +1145,8 @@ def _show_aircraft_history(frame: pd.DataFrame, now: datetime) -> None:
     selected_label = st.selectbox(
         "Aircraft",
         options=labels,
-        help="Each option is the callsign and the ICAO24 address.",
+        index=0,
+        help="Search by callsign or ICAO24. The count is the number of saved rows. The default is the aircraft with the most saved observations.",
     )
     icao24 = dict(choices)[selected_label]
     st.caption(
@@ -1015,14 +1243,40 @@ def _show_changes(history: pd.DataFrame) -> None:
     st.dataframe(saved_change_table(history), width="stretch", hide_index=True)
 
 
-def _show_bounding_box(config: OpenSkyConfig) -> None:
-    box = config.bounding_box
-    st.subheader("Bounding box")
-    st.write(
-        f"Latitude {box.lamin} to {box.lamax}, "
-        f"longitude {box.lomin} to {box.lomax} "
-        f"({box.area_sq_degrees:.2f} square degrees)."
+def _show_data_explorer(
+    frame: pd.DataFrame,
+    config: OpenSkyConfig | None,
+    config_error: str | None,
+    source: str,
+) -> None:
+    st.subheader("Processed observations")
+    st.caption(
+        f"{len(frame):,} saved rows. "
+        "Latitude and longitude are shown to five decimal places. "
+        "This table is the loaded dataset, not a live feed."
     )
+    columns = [column for column in LATEST_TABLE_COLUMNS if column in frame.columns]
+    display = _display_table(frame, columns) if columns else frame.copy()
+    st.dataframe(display, width="stretch", hide_index=True, alt="Processed aircraft observations")
+    st.download_button(
+        "Download processed observations",
+        data=display.to_csv(index=False).encode("utf-8"),
+        file_name="skysafe_processed_observations.csv",
+        mime="text/csv",
+        key="processed_csv",
+    )
+    st.subheader("Local raw JSON preview")
+    if source == AZURE_SOURCE:
+        st.caption(
+            "This preview reads a JSON file on this computer. "
+            "It is not the Azure processed dataset and it does not read the raw-aircraft container."
+        )
+    else:
+        st.caption(
+            "This preview reads the newest local raw JSON file. "
+            "It is separate from the processed Parquet table."
+        )
+    _show_raw_snapshot(config, config_error)
 
 
 def _show_raw_snapshot(config: OpenSkyConfig | None, config_error: str | None) -> None:
@@ -1087,10 +1341,14 @@ def _display_table(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
         if pd.api.types.is_datetime64_any_dtype(table[column]):
             stamps = _timestamps(table[column])
             table[column] = stamps.dt.strftime("%Y-%m-%d %H:%M:%S UTC")
+        elif column in {"latitude", "longitude"}:
+            numbers = pd.to_numeric(table[column], errors="coerce")
+            table[column] = numbers.map(lambda value: "" if pd.isna(value) else f"{float(value):.5f}")
         elif pd.api.types.is_numeric_dtype(table[column]) and not pd.api.types.is_bool_dtype(
             table[column]
         ):
-            table[column] = pd.to_numeric(table[column], errors="coerce").round(1)
+            numbers = pd.to_numeric(table[column], errors="coerce")
+            table[column] = numbers.map(lambda value: "" if pd.isna(value) else f"{float(value):,.1f}")
     return table.rename(columns={column: COLUMN_LABELS.get(column, column) for column in table.columns})
 
 
@@ -1100,11 +1358,9 @@ def _write_latest_values(row: pd.Series) -> None:
     altitude_text = "unavailable"
     speed_text = "unavailable"
     if altitude is not None:
-        altitude_text = _format_number(row.get(altitude[0]))
-        altitude_text = f"{altitude_text} ({altitude[1]})"
+        altitude_text = f"{_format_number(row.get(altitude[0]))} {_measurement_unit(altitude[1])}"
     if speed is not None:
-        speed_text = _format_number(row.get(speed[0]))
-        speed_text = f"{speed_text} ({speed[1]})"
+        speed_text = f"{_format_number(row.get(speed[0]))} {_measurement_unit(speed[1])}"
     st.write(f"Latest saved altitude: {altitude_text}. Latest saved ground speed: {speed_text}.")
 
 
@@ -1128,7 +1384,12 @@ def _render_saved_map(positions: pd.DataFrame, box: object | None) -> None:
         return
     if box is not None:
         st.caption("The outline is the monitored bounding box. Markers are saved aircraft positions.")
-    st.pydeck_chart(saved_position_deck(markers, box), height=520, width="stretch")
+    st.pydeck_chart(
+        saved_position_deck(markers, box),
+        height=MAP_PIXEL_HEIGHT,
+        width=MAP_PIXEL_WIDTH,
+        alt="Saved aircraft positions inside the monitored bounding box",
+    )
 
 
 def _measurement_text(row: dict[str, object], fields: tuple[tuple[str, str], ...]) -> str:
@@ -1169,6 +1430,16 @@ def _format_saved_change(
     if rate and not (float(gap) > 0 and float(gap) <= 60):
         return "gap outside 0 to 60 seconds"
     return "unavailable"
+
+
+def _measurement_unit(label: str) -> str:
+    """Return the unit inside a column label such as ``Altitude (ft)``."""
+
+    start = label.rfind("(")
+    end = label.rfind(")")
+    if start >= 0 and end > start:
+        return label[start + 1 : end]
+    return label
 
 
 def _format_number(value: object) -> str:

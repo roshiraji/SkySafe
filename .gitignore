@@ -5,6 +5,8 @@ env/
 
 # Secrets. Copy .env.example to .env and fill in OpenSky credentials locally.
 .env
+.env.*
+!.env.example
 
 # Python
 __pycache__/
@@ -29,6 +31,18 @@ azure_functions/vendor/
 azure_functions/.python_packages/
 azure_functions/__blobstorage__/
 azure_functions/__queuestorage__/
+
+# Generated exploratory analysis. The script that creates these files is kept.
+reports/eda/*
+!reports/eda/.gitkeep
+
+# Trained anomaly models and generated evaluation outputs.
+# Serialized models are local artifacts. The December 15 experiment is recorded in docs/anomaly_evaluation.md.
+*.joblib
+models/anomaly/*
+!models/anomaly/.gitkeep
+reports/anomaly/*
+!reports/anomaly/.gitkeep
 
 # OS / editor
 .DS_Store

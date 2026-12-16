@@ -1,4 +1,4 @@
-"""Reserved for later SkySafe processing.
+"""Trajectory processing for saved OpenSky snapshots.
 
-Anomaly detection is intentionally not implemented yet.
+Anomaly screens live in ``src/analysis`` and are not part of the cloud rebuild.
 """

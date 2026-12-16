@@ -2,7 +2,7 @@
 
 SkySafe ingests aircraft state vectors from the [OpenSky Network](https://opensky-network.org/) REST API for a configurable geographic bounding box, cleans those snapshots, and displays the saved results. The default box is Palm Beach County, Florida. A timer function in Azure uploads raw snapshots to Blob Storage. A second timer function, implemented locally and not yet published, rebuilds the processed Parquet dataset from those snapshots.
 
-Anomaly detection is not implemented. Processing converts units and calculates changes between saved observations. It does not label aircraft or predict outcomes.
+Anomaly screens run locally on the saved table. They are experimental and are not an aviation safety system. Processing converts units and calculates changes between saved observations. It does not label aircraft or predict outcomes.
 
 ## Layout
 
@@ -12,13 +12,24 @@ SkySafe/
 │   ├── ingestion/
 │   │   ├── opensky_client.py
 │   │   └── azure_blob_uploader.py
-│   └── processing/
-│       └── aircraft_processor.py
+│   ├── processing/
+│   │   └── aircraft_processor.py
+│   └── analysis/
+│       ├── anomaly_detector.py
+│       ├── isolation_forest.py
+│       ├── evaluation.py
+│       └── inference.py
+├── scripts/
+│   ├── eda_processed_aircraft.py
+│   └── train_anomaly_models.py
 ├── data/
 │   ├── raw/            # timestamped OpenSky JSON responses
 │   └── processed/      # aircraft.parquet used by the dashboard
 ├── dashboard/
-│   └── app.py
+│   ├── app.py
+│   └── anomaly_view.py
+├── models/anomaly/     # local trained models; generated files are not committed
+├── reports/            # generated EDA and anomaly reports; not committed
 ├── azure_functions/     # ingestion is published; processing is not yet
 │   ├── function_app.py
 │   ├── ingest_job.py
@@ -30,6 +41,8 @@ SkySafe/
 │   ├── local.settings.json.example
 │   ├── stage_package.ps1
 │   └── .venv/                    # local Python 3.12 environment; not committed
+├── docs/
+│   └── anomaly_evaluation.md  # December 15, 2026 experiment record
 ├── tests/
 ├── .env                # local only; not committed
 ├── .env.example
@@ -40,12 +53,14 @@ SkySafe/
 
 ## Setup
 
-Python 3.11 or newer is required. Credentials are read from the environment. Nothing in the repository contains an API secret.
+Python 3.11 or newer is required for the dashboard and the local anomaly screens. The Azure Functions package is a separate Python 3.12 environment under `azure_functions/.venv`. Credentials are read from the environment. Nothing in the repository contains an API secret, a storage key, a trained model, or a generated dataset.
+
+A fresh checkout does not include `models/anomaly/*.joblib` or `data/processed/aircraft.parquet`. Rule screens still run without a model. Isolation Forest scores appear after the training command below.
 
 Windows (PowerShell):
 
 ```powershell
-mkdir SkySafe
+git clone https://github.com/roshiraji/SkySafe.git
 cd SkySafe
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -57,7 +72,7 @@ copy .env.example .env
 Linux and macOS:
 
 ```bash
-mkdir SkySafe
+git clone https://github.com/roshiraji/SkySafe.git
 cd SkySafe
 python3.11 -m venv .venv
 source .venv/bin/activate
@@ -133,7 +148,19 @@ The dashboard shows saved aircraft observations. It is not a live track. The sid
 
 Set `SKYSAFE_DATA_SOURCE=azure` before launch only when the page should open on the blob. Any other value, including an unset variable, opens the local file. Azure mode does not switch back to the local file when a download fails.
 
-The map, aircraft dropdown, altitude history, ground-speed history, and change table are the same in both modes. The map is centered at latitude 26.7, longitude -80.2. Hover a marker for callsign, ICAO24, altitude, and ground speed. History charts keep a gap longer than 30 minutes from being drawn as one flight. Anomaly detection is not implemented. A collapsed section still shows the newest local raw JSON snapshot. The page does not call OpenSky.
+The page has four tabs: Overview, Aircraft History, Anomaly Analysis, and Data Explorer. They all use the selected table. The maps are fitted to the configured bounding box and use a fixed chart size, so a wide window does not pull the view west past the collection boundary. Positions are passed to the map as longitude, then latitude. Hover a marker for callsign, ICAO24, altitude, and ground speed. History charts keep a gap longer than 30 minutes from being drawn as one flight. The aircraft list defaults to the identifier with the most saved rows and can be searched by callsign or ICAO24. The page does not call OpenSky.
+
+The overview map has three modes. **Latest snapshot** is the default. It draws aircraft from the newest processed collection time (`observed_at`, or the Unix `time` column when that is the only snapshot clock). It does not pick each aircraft's newest `position_at` across the whole archive. **Observation density** counts saved positions in a date range. **Historical latest positions** keeps one newest saved position per aircraft inside a date range. All three are stored positions, not live tracking.
+
+The collapsed raw section is a **local JSON preview**. In Azure mode it still reads a file on this computer. It does not read the `raw-aircraft` container.
+
+### Anomaly analysis
+
+The Anomaly Analysis section applies experimental rule screens to the loaded table and, when a local model file exists, adds Isolation Forest scores. Opening or refreshing the dashboard does not train a model. A score is an unusualness rank. It is not a probability of an emergency. SkySafe is not a real-time aviation safety system.
+
+The first metric row is **full-table inference**. It scores every loaded row with the cutoff that was frozen on the validation snapshots, so training-window rows are included. It counts flagged observations separately from unique flagged aircraft. The second metric row is the **held-out test window** stored in the model metadata. Only snapshots inside that saved interval are counted there. The December 15, 2026 numbers are in `docs/anomaly_evaluation.md`. A newer Azure table can change both rows. The score chart draws the frozen cutoff as a vertical line. Rule-only, model-only, and overlap use the same colors on the chart and the map.
+
+If `models/anomaly/` has no trained file, the section says the model is unavailable and still shows rule results. If the table is missing a required column, the section says the schema is incompatible.
 
 The sidebar shows when the Parquet data was last updated and when the dashboard loaded that copy. Those times are different. **Data updated** is the local file time or the blob's last-modified time in UTC. **Dashboard loaded** is when this Streamlit process read it. The processed table is cached for 5 minutes. **Refresh Data** clears only that cache and reads the selected source again.
 
@@ -401,13 +428,94 @@ A successful run logs how many snapshots were read, how many malformed snapshots
 
 ### Known limitations
 
-Ingestion every 30 minutes does not produce the one-minute history the vertical-rate rule expects. `calculated_vertical_rate_fpm` is present only when two positions for the same aircraft are more than 0 seconds apart and at most 60 seconds apart. Consecutive cloud snapshots are normally 30 minutes apart, so that column is usually empty. `altitude_change_ft` and `speed_change_knots` are still the difference between the two saved points. That difference is not a continuous flight, and it is not an anomaly score. Anomaly detection is not implemented. The dashboard still splits history charts at gaps longer than 30 minutes.
+Ingestion every 30 minutes does not produce the one-minute history the vertical-rate calculation expects. `calculated_vertical_rate_fpm` is present only when two positions for the same aircraft are more than 0 seconds apart and at most 60 seconds apart. Consecutive cloud snapshots are normally 30 minutes apart, so that column is usually empty. `altitude_change_ft` and `speed_change_knots` are still the difference between the two saved points. That difference is not a continuous flight. The anomaly models do not turn that gap into a vertical rate. The dashboard still splits history charts at gaps longer than 30 minutes.
 
-The processor rebuilds the whole table. It does not append one snapshot to the previous Parquet file. Two runs cannot write at once, but a run that exceeds the snapshot or byte budget leaves the previous file unchanged and reports a failed execution.
+The processor rebuilds the whole table. It does not append one snapshot to the previous Parquet file. Two runs cannot write at once, but a run that exceeds the snapshot or byte budget leaves the previous file unchanged and reports a failed execution. `PROCESSING_MAX_SNAPSHOTS` defaults to 2,000 files and `PROCESSING_MAX_BYTES` defaults to 64 MiB. At the deployed 30-minute schedule that cap is about 41 days of snapshots. This change is not implemented. A later incremental design would:
+
+1. Store the snapshot file name on each processed row, plus a small manifest blob of snapshot names already included in `aircraft.parquet`.
+2. On each run, list `states_*.json` and download only names that are not in the manifest.
+3. Keep the existing lease. If the new snapshots exceed a per-run budget, leave the current Parquet unchanged.
+4. Convert the new snapshots with the same record parser, append them, and drop duplicates on ICAO24, position time, longitude, and latitude.
+5. Recompute altitude change, speed change, and the 60-second vertical rate only for ICAO24 values that appear in the new snapshots. Do not widen the 60-second rule to the 30-minute gap.
+6. Write the new Parquet to a temporary blob, then copy it over `aircraft.parquet` only after the frame and manifest are complete. A failed run deletes the temporary blob and keeps the previous file.
+7. Raise the 2,000-file full rebuild only as a stopgap. The incremental path is what keeps the archive usable after the cap.
+
+Do not deploy that design until it is reviewed. The current function still refuses a full rebuild above the cap and leaves the existing blob in place.
+
+## Hybrid anomaly detection
+
+SkySafe screens saved rows with rules and with two Isolation Forest models. The screens run locally. They are not deployed with the Azure Functions, and they do not call OpenSky. Thresholds are experimental values chosen for this dataset. They are not aviation safety standards.
+
+### Rules
+
+Rules read the processed units: `altitude_ft` in feet, `speed_knots` in knots, `vertical_rate_fpm` in feet per minute, and `position_age_seconds` in seconds. A value equal to a threshold is not flagged.
+
+| Rule | Category | Screen |
+| --- | --- | --- |
+| Reported vertical rate above +6000 ft/min | Unusual measurement | `vertical_rate_fpm > 6000` |
+| Reported vertical rate below −6000 ft/min | Unusual measurement | `vertical_rate_fpm < -6000` |
+| Ground speed above 700 knots | Unusual measurement | `speed_knots > 700` |
+| Airborne altitude above 50,000 feet | Unusual measurement | airborne and `altitude_ft > 50000` |
+| On-ground altitude above 5,000 feet | Data quality | on ground and `altitude_ft > 5000` |
+| On-ground speed above 100 knots | Data quality | on ground and `speed_knots > 100` |
+| Position age above 300 seconds | Data quality | `position_age_seconds > 300` |
+| Invalid coordinates | Data quality | non-finite, outside Earth range, or exactly 0, 0 |
+| Outside the Palm Beach box | Data quality | valid coordinates outside the configured box |
+| Negative ground speed | Data quality | `speed_knots < 0` |
+| Invalid or inconsistent timestamps | Data quality | unreadable clock, or position time after the snapshot |
+| Duplicate ICAO24 and snapshot time | Data quality | more than one row for the same aircraft and snapshot |
+
+A small negative barometric altitude near sea level is not flagged. Missing altitude on a row marked on the ground is tracked as a missing measurement and is not an anomaly flag. One observation can carry more than one flag. Each flag includes the ICAO24, callsign, snapshot time, rule id, category, observed value, threshold, units, explanation, and coordinates.
+
+### Isolation Forest
+
+The forest is scikit-learn `IsolationForest` with 200 trees and random seed 42. The displayed score is the negative of `decision_function` after a `StandardScaler` fit on the training rows only. A higher score means more unusual. It is not a probability.
+
+Both models train on airborne rows only. A row is eligible when it is airborne, has a readable snapshot time, does not have a position time after that snapshot, has finite coordinates, and has a finite value for every selected feature. Rule-flagged rows stay in the training set so the comparison is not biased by removing them first. Missing feature values are dropped (complete cases). The December 15 review found little airborne missingness. `calculated_vertical_rate_fpm` is not a feature, and the trainer does not compute a rate across a 30-minute gap. ICAO24, callsign, sensors, category, and squawk are not features.
+
+| Model | Features |
+| --- | --- |
+| A, measurement | `altitude_ft`, `speed_knots`, `vertical_rate_fpm` |
+| B, contextual | Model A plus `latitude`, `longitude`, `position_age_seconds` |
+
+Snapshot timestamps are ordered and cut near 70% train, 15% validation, and 15% test. Rows that share a snapshot time stay in one split. The 0.5%, 1%, and 2% validation cutoffs are compared. The 1% cutoff is frozen before the test rows are counted. There are no verified anomaly labels, so the report does not include accuracy, precision, recall, F1, or ROC-AUC.
+
+### Train and load
+
+Training reads Azure in read-only mode unless you pass a local file. It writes `models/anomaly/measurement.joblib`, `models/anomaly/contextual.joblib`, matching metadata JSON, and `reports/anomaly/`. Those generated files are gitignored. The dashboard loads only this local folder, and it refuses a model whose metadata features do not match this code.
+
+The models currently on disk were trained on 2026-12-15 with joblib 1.5.3. The repository now loads them with joblib 1.6.0 because joblib 1.5.3 assigns `array.shape` while unpickling, and NumPy 2.5 warns on that assignment once per stored array. The model files were not retrained. Their metadata still records joblib 1.5.3, NumPy 2.5.4, scikit-learn 1.8.0, the blob time `2026-12-15T13:10:55+00:00`, and the frozen cutoffs. That record is copied into `docs/anomaly_evaluation.md`. Running the training command again on a larger blob replaces the local artifacts and will not reproduce those cutoffs.
+
+Windows (PowerShell), from the project root. The trainer is `scripts/train_anomaly_models.py`.
+
+```powershell
+az login
+.\.venv\Scripts\python.exe scripts\train_anomaly_models.py
+```
+
+A local file, with no Azure read:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\train_anomaly_models.py --local data\processed\aircraft.parquet
+```
+
+Launch the dashboard after training:
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run dashboard/app.py
+```
+
+The Anomaly Analysis section shows counts, the score distribution, category counts, an altitude-versus-speed scatter plot, a map of filtered flags, and a table with CSV export. Filters cover date, ICAO24, detection method (rule only, model only, overlap), and category. The page shows the training window, feature set, frozen cutoff, and the current table time. Overlap is labeled only for rows eligible for both the rules and the selected model.
+
+### Limits and false positives
+
+A high score or a rule flag can be a noisy OpenSky sample, a business-jet cruise level, a strong tailwind, a takeoff roll marked on the ground, or a bad altitude on a ground flag. The known December 15 examples (CNS1510 at 113,600 feet on the ground, EJA549 at 220 knots on the ground, FDX619 at 6,720 ft/min, and LXJ567 at 6,272 ft/min) were not confirmed emergencies. Model B can move with latitude, longitude, or position age even when the aircraft measurements are ordinary. The 30-minute sample cannot see an event that begins and ends between snapshots, and two rows for one ICAO24 are often different passes.
+
+The comparison written by the training command is in `reports/anomaly/evaluation.md`. That folder is gitignored. The committed copy of the December 15, 2026 run is `docs/anomaly_evaluation.md`.
 
 ## Tests
 
-The automated tests do not call the network. OpenSky HTTP responses and Azure Blob uploads are mocked. The last full run reported 72 passed. That result is separate from the local Functions host test and from the scheduled cloud ingestion run that wrote `states_20261114T013000044556Z.json`.
+The automated tests do not call the network. OpenSky HTTP responses and Azure Blob uploads are mocked. Anomaly tests use synthetic rows. The last full run is recorded at the end of `docs/anomaly_evaluation.md`. That result is separate from the local Functions host test and from the scheduled cloud ingestion run that wrote `states_20261114T013000044556Z.json`.
 
 Windows (PowerShell), from the project root with the virtual environment active:
 

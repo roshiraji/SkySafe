@@ -14,17 +14,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from dashboard.app import (  # noqa: E402
-    MAP_CENTER_LATITUDE,
-    MAP_CENTER_LONGITUDE,
-    MAP_ZOOM,
+    bounding_ring,
+    fit_bounding_zoom,
+    map_view_state,
     PROCESSED_PATH,
     TRACK_GAP_SECONDS,
     aircraft_choices,
     aircraft_history,
+    filter_snapshot_dates,
     format_age,
     format_timestamp,
     history_chart,
     latest_known_positions,
+    latest_snapshot_positions,
     load_processed_aircraft,
     map_marker_frame,
     missing_coordinate_count,
@@ -35,6 +37,7 @@ from dashboard.app import (  # noqa: E402
     saved_change_table,
     saved_position_deck,
     status_message,
+    _display_table,
     time_series_frame,
 )
 
@@ -183,7 +186,11 @@ def test_latest_positions_reject_invalid_coordinates() -> None:
 def test_aircraft_choices_use_callsign_and_icao24() -> None:
     choices = aircraft_choices(_history_frame())
 
-    assert choices == [("N100 (aaa111)", "aaa111"), ("TEST1 (bbb222)", "bbb222")]
+    assert choices[0][1] == "aaa111"
+    assert choices[0][0].startswith("N100 (aaa111)")
+    assert "3 observations" in choices[0][0]
+    assert choices[1][0].startswith("TEST1 (bbb222)")
+    assert "2 observations" in choices[1][0]
 
 
 def test_history_keeps_the_latest_row_for_a_duplicate_timestamp() -> None:
@@ -275,19 +282,67 @@ def test_map_stays_on_palm_beach_and_does_not_invent_positions() -> None:
 
     markers = map_marker_frame(positions)
     deck = saved_position_deck(markers)
+    view = map_view_state(None)
 
     assert markers["icao24"].tolist() == ["adea26", "n123"]
-    assert MAP_CENTER_LATITUDE == 26.7
-    assert MAP_CENTER_LONGITUDE == -80.2
-    assert deck.initial_view_state.latitude == MAP_CENTER_LATITUDE
-    assert deck.initial_view_state.longitude == MAP_CENTER_LONGITUDE
-    assert deck.initial_view_state.zoom == MAP_ZOOM
+    assert deck.initial_view_state.latitude == pytest.approx(view.latitude)
+    assert deck.initial_view_state.longitude == pytest.approx(view.longitude)
+    assert deck.initial_view_state.zoom == pytest.approx(view.zoom)
+    assert "[longitude, latitude]" in str(deck.layers[-1].get_position)
+    assert "[latitude, longitude]" not in str(deck.layers[-1].get_position)
     assert markers.loc[0, "callsign"] == "AAL2205"
     assert markers.loc[0, "altitude"] == "16,075.0 ft"
     assert markers.loc[0, "ground_speed"] == "354.1 knots"
     assert markers.loc[1, "callsign"] == "no callsign"
     assert markers.loc[1, "altitude"] == "unavailable"
-    assert not ((markers["latitude"] == MAP_CENTER_LATITUDE) & (markers["longitude"] == MAP_CENTER_LONGITUDE) & (markers["icao24"] == "center")).any()
+    assert not ((markers["latitude"] == view.latitude) & (markers["longitude"] == view.longitude) & (markers["icao24"] == "center")).any()
+
+
+def test_map_polygon_uses_longitude_then_latitude_and_fits_the_box() -> None:
+    from ingestion.opensky_client import BoundingBox
+
+    box = BoundingBox(lamin=26.32, lomin=-80.89, lamax=26.99, lomax=-80.03)
+    ring = bounding_ring(box)
+    deck = saved_position_deck(
+        pd.DataFrame(
+            {
+                "latitude": [26.7],
+                "longitude": [-80.4],
+                "callsign": ["TEST"],
+                "icao24": ["abc123"],
+                "altitude": "1,000.0 ft",
+                "ground_speed": "200.0 knots",
+            }
+        ),
+        box,
+    )
+
+    assert ring == [
+        [box.lomin, box.lamin],
+        [box.lomax, box.lamin],
+        [box.lomax, box.lamax],
+        [box.lomin, box.lamax],
+    ]
+    assert deck.layers[0].data[0]["coordinates"] == ring
+    assert "[longitude, latitude]" in str(deck.layers[1].get_position)
+    assert "[latitude, longitude]" not in str(deck.layers[1].get_position)
+    assert deck.initial_view_state.latitude == pytest.approx((box.lamin + box.lamax) / 2)
+    assert deck.initial_view_state.longitude == pytest.approx((box.lomin + box.lomax) / 2)
+    # Deck.gl's world is 512 pixels at zoom 0. This zoom keeps the full box
+    # inside the fixed chart; the previous 256-pixel formula returned 9.8 and
+    # clipped the coast and the northern and southern boundaries.
+    assert fit_bounding_zoom(box.lamin, box.lamax, box.lomin, box.lomax) == pytest.approx(8.8)
+
+
+def test_coordinates_keep_five_decimals_and_large_numbers_use_separators() -> None:
+    table = _display_table(
+        pd.DataFrame({"latitude": [26.68451], "longitude": [-80.66761], "altitude_ft": [12500]}),
+        ["latitude", "longitude", "altitude_ft"],
+    )
+
+    assert table.iloc[0]["Latitude"] == "26.68451"
+    assert table.iloc[0]["Longitude"] == "-80.66761"
+    assert table.iloc[0]["Altitude (ft)"] == "12,500.0"
 
 
 def test_history_chart_marks_points_and_avoids_a_zero_baseline() -> None:
@@ -383,11 +438,15 @@ def test_format_age_handles_missing_short_and_future_times() -> None:
 
 
 def test_dashboard_source_does_not_label_aircraft_as_dangerous() -> None:
-    source = (ROOT / "dashboard" / "app.py").read_text(encoding="utf-8").casefold()
+    source = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in ((ROOT / "dashboard" / "app.py"), (ROOT / "dashboard" / "anomaly_view.py"))
+    ).casefold()
 
     for word in ("dangerous", "crash", "collision", "threat", "hazard"):
         assert word not in source
-    assert "anomaly detection is not implemented" in source
+    assert "not a real-time aviation safety system" in source
+    assert "not a probability of an emergency" in source
 
 
 def test_readme_includes_powershell_dashboard_launch() -> None:
@@ -395,7 +454,12 @@ def test_readme_includes_powershell_dashboard_launch() -> None:
 
     assert "```powershell" in readme
     assert "streamlit run dashboard/app.py" in readme
+    assert "scripts/train_anomaly_models.py" in readme
+    assert "docs/anomaly_evaluation.md" in readme
+    assert "git clone https://github.com/roshiraji/SkySafe.git" in readme
     assert "data/processed/aircraft.parquet" in readme
+    assert "Full-table inference" in (ROOT / "dashboard" / "anomaly_view.py").read_text(encoding="utf-8")
+    assert "Held-out test window" in (ROOT / "dashboard" / "anomaly_view.py").read_text(encoding="utf-8")
 
 
 def test_project_parquet_loads_when_present() -> None:
@@ -420,6 +484,35 @@ def test_project_parquet_loads_when_present() -> None:
     )
 
 
+def test_latest_snapshot_uses_collection_time_not_position_time() -> None:
+    older_snapshot = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+    newer_snapshot = datetime(2026, 12, 2, 12, 30, tzinfo=timezone.utc)
+    frame = pd.DataFrame(
+        [
+            {
+                "icao24": "oldac",
+                "latitude": 26.6,
+                "longitude": -80.2,
+                "observed_at": older_snapshot,
+                "position_at": newer_snapshot,
+            },
+            {
+                "icao24": "newac",
+                "latitude": 26.7,
+                "longitude": -80.3,
+                "observed_at": newer_snapshot,
+                "position_at": older_snapshot,
+            },
+        ]
+    )
+
+    positions = latest_snapshot_positions(frame)
+    filtered = filter_snapshot_dates(frame, newer_snapshot.date(), newer_snapshot.date())
+
+    assert set(positions["icao24"]) == {"newac"}
+    assert set(filtered["icao24"]) == {"newac"}
+
+
 def test_dashboard_app_runs() -> None:
     pytest.importorskip("streamlit.testing.v1")
     from streamlit.testing.v1 import AppTest
@@ -440,6 +533,9 @@ def test_dashboard_app_runs() -> None:
         for element in collection
     ).casefold()
     assert "real-time" in visible
-    assert "anomaly detection is not implemented" in visible
+    assert "not a real-time aviation safety system" in visible
+    assert "not a probability of an emergency" in visible
+    assert "full-table inference" in visible
+    assert "held-out test window" in visible
     assert "dangerous" not in visible
     assert "crash" not in visible
