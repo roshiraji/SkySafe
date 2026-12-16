@@ -73,7 +73,7 @@ def ingest_opensky_states(timer: func.TimerRequest) -> None:
     use_monitor=True,
 )
 def process_aircraft_snapshots(timer: func.TimerRequest) -> None:
-    """Rebuild aircraft.parquet from raw JSON already stored in Blob Storage.
+    """Publish new raw snapshots into the committed processed dataset.
 
     The processing modules are imported here so a processing import problem
     does not prevent ingest_opensky_states from being registered.

@@ -87,10 +87,14 @@ def clean_aircraft_data(df):
         df["observed_at"] - df["position_at"]
     ).dt.total_seconds()
 
-    # Remove duplicate observations
-    df = df.drop_duplicates(
-        subset=["icao24", "time_position", "longitude", "latitude"]
-    )
+    # Repeated copies of the same position inside one snapshot keep the first row.
+    # source_snapshot is part of the key when it is present, so the same
+    # position reported by two different snapshots stays two observations.
+    identity = ["icao24", "time_position", "longitude", "latitude"]
+    if "source_snapshot" in df.columns:
+        identity = ["source_snapshot", *identity]
+    present = [column for column in identity if column in df.columns]
+    df = df.drop_duplicates(subset=present)
 
     # Organize by aircraft and observation time
     df = df.sort_values(

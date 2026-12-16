@@ -1,6 +1,7 @@
 """Train the local Isolation Forest artifacts and write the evaluation report.
 
-Azure access is a read of aircraft.parquet. This command does not upload
+Azure access reads the committed dataset pointer when current.json exists,
+and otherwise reads the legacy aircraft.parquet blob. This command does not upload
 blobs, call OpenSky, or start a model from the Streamlit dashboard.
 
 From the project root:
@@ -26,7 +27,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from analysis.evaluation import assert_split_integrity, evaluate_frame  # noqa: E402
 from analysis.isolation_forest import MODEL_A, MODEL_B, save_artifact  # noqa: E402
-from dashboard.azure_data import download_aircraft_parquet, read_parquet_bytes  # noqa: E402
+from dashboard.azure_data import download_committed_dataset, read_parquet_bytes  # noqa: E402
 from dashboard.app import prepare_frame  # noqa: E402
 
 REPORT_DIR = ROOT / "reports" / "anomaly"
@@ -76,10 +77,10 @@ def _load(local_path: Path | None) -> tuple[pd.DataFrame, str]:
         modified = pd.Timestamp(local_path.stat().st_mtime, unit="s", tz="UTC").isoformat()
         print(f"Loaded local file {local_path} ({len(frame)} rows).")
         return frame, modified
-    content, blob_updated = download_aircraft_parquet()
+    content, blob_updated, blob_name = download_committed_dataset()
     frame = read_parquet_bytes(content)
     print(
-        f"Downloaded aircraft.parquet ({len(frame)} rows, blob last modified {blob_updated.isoformat()})."
+        f"Downloaded {blob_name} ({len(frame)} rows, blob last modified {blob_updated.isoformat()})."
     )
     return frame, blob_updated.isoformat()
 

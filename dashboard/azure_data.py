@@ -8,6 +8,7 @@ This module does not read storage account keys, connection strings, or SAS token
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 from datetime import datetime, timezone
@@ -27,14 +28,16 @@ logger = logging.getLogger("skysafe.dashboard")
 DEFAULT_ACCOUNT_NAME = "stskysafedev"
 DEFAULT_CONTAINER_NAME = "processed-aircraft"
 PROCESSED_BLOB_NAME = "aircraft.parquet"
+POINTER_BLOB_NAME = "current.json"
 
 
 class AzureDataError(Exception):
     """A download or Parquet failure with a message safe to show in Streamlit."""
 
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, blob_name: str = PROCESSED_BLOB_NAME) -> None:
         super().__init__(message)
         self.message = message
+        self.blob_name = blob_name
 
 
 def storage_settings() -> tuple[str, str]:
@@ -58,12 +61,63 @@ def download_aircraft_parquet(
     container_name: str | None = None,
     blob_name: str = PROCESSED_BLOB_NAME,
 ) -> tuple[bytes, datetime]:
-    """Download ``aircraft.parquet`` and return its bytes and UTC last-modified time."""
+    """Download the committed dataset, or the legacy blob when no pointer exists."""
+
+    content, modified, _resolved = download_committed_dataset(
+        service_client=service_client,
+        account_name=account_name,
+        container_name=container_name,
+        blob_name=blob_name,
+    )
+    return content, modified
+
+
+def download_committed_dataset(
+    *,
+    service_client: BlobServiceClient | None = None,
+    account_name: str | None = None,
+    container_name: str | None = None,
+    blob_name: str = PROCESSED_BLOB_NAME,
+) -> tuple[bytes, datetime, str]:
+    """Resolve ``current.json`` and return Parquet bytes, modified time, and blob name.
+
+    A missing pointer reads the legacy ``aircraft.parquet`` blob. A pointer that
+    exists but cannot be parsed, or a version blob that cannot be read, raises
+    ``AzureDataError`` and does not read the legacy blob.
+    """
 
     account, container = storage_settings()
     account = (account_name or account).strip()
     container = (container_name or container).strip()
     client = service_client if service_client is not None else _service_client(account)
+    pointer = _download_named(client, account, container, POINTER_BLOB_NAME, missing_ok=True)
+    if pointer is None:
+        content, modified = _download_named(client, account, container, blob_name, missing_ok=False)
+        return content, modified, blob_name
+    try:
+        document = json.loads(pointer[0])
+        resolved = document["parquet_blob"]
+        if not isinstance(resolved, str) or not resolved.strip():
+            raise ValueError("parquet_blob is missing")
+        if document.get("schema") != 1:
+            raise ValueError("schema is missing")
+    except (json.JSONDecodeError, UnicodeError, ValueError, TypeError, KeyError) as exc:
+        raise AzureDataError(
+            "current.json was found but is not a usable dataset pointer. "
+            f"Legacy {blob_name} was not read.",
+            blob_name=POINTER_BLOB_NAME,
+        ) from exc
+    try:
+        content, modified = _download_named(client, account, container, resolved, missing_ok=False)
+    except AzureDataError as exc:
+        raise AzureDataError(
+            f"Committed dataset {resolved} could not be read. Legacy {blob_name} was not read.",
+            blob_name=resolved,
+        ) from exc
+    return content, modified, resolved
+
+
+def _download_named(client, account: str, container: str, blob_name: str, *, missing_ok: bool):
     blob = client.get_blob_client(container=container, blob=blob_name)
     try:
         properties = blob.get_blob_properties()
@@ -72,39 +126,49 @@ def download_aircraft_parquet(
         _log_failure(exc)
         raise AzureDataError(
             "Azure CLI credentials are unavailable or expired. "
-            "Run az login in a terminal, then choose Refresh Data."
+            "Run az login in a terminal, then choose Refresh Data.",
+            blob_name=blob_name,
         ) from exc
     except ClientAuthenticationError as exc:
         _log_failure(exc)
         raise AzureDataError(
-            "Azure authentication failed. Run az login and use an account that can read Blob Storage."
+            "Azure authentication failed. Run az login and use an account that can read Blob Storage.",
+            blob_name=blob_name,
         ) from exc
     except ResourceNotFoundError as exc:
         _log_failure(exc)
         code = _error_code(exc)
         if code == "ContainerNotFound":
             raise AzureDataError(
-                f"Container {container} was not found in storage account {account}."
+                f"Container {container} was not found in storage account {account}.",
+                blob_name=blob_name,
             ) from exc
-        raise AzureDataError(f"{blob_name} was not found in {account}/{container}.") from exc
+        if missing_ok and code == "BlobNotFound":
+            return None
+        raise AzureDataError(
+            f"{blob_name} was not found in {account}/{container}.",
+            blob_name=blob_name,
+        ) from exc
     except HttpResponseError as exc:
         _log_failure(exc)
         if getattr(exc, "status_code", None) == 403:
             raise AzureDataError(
                 f"Permission denied reading {container}. "
-                "Storage Blob Data Reader on that container is required."
+                "Storage Blob Data Reader on that container is required.",
+                blob_name=blob_name,
             ) from exc
         status = getattr(exc, "status_code", None)
         raise AzureDataError(
-            f"Could not download {blob_name} (HTTP {status or 'error'})."
+            f"Could not download {blob_name} (HTTP {status or 'error'}).",
+            blob_name=blob_name,
         ) from exc
     except ServiceRequestError as exc:
         _log_failure(exc)
         raise AzureDataError(
-            f"Storage account {account} could not be reached. Check AZURE_STORAGE_ACCOUNT_NAME."
+            f"Storage account {account} could not be reached. Check AZURE_STORAGE_ACCOUNT_NAME.",
+            blob_name=blob_name,
         ) from exc
-    modified = _as_utc(properties.last_modified)
-    return content, modified
+    return content, _as_utc(properties.last_modified)
 
 
 def read_parquet_bytes(content: bytes) -> pd.DataFrame:

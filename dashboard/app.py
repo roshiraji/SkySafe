@@ -825,7 +825,7 @@ def cached_azure_aircraft(account_name: str, container_name: str) -> dict[str, o
 
     loaded_at = datetime.now(timezone.utc)
     try:
-        content, updated = azure_data.download_aircraft_parquet(
+        content, updated, blob_name = azure_data.download_committed_dataset(
             account_name=account_name,
             container_name=container_name,
         )
@@ -839,7 +839,7 @@ def cached_azure_aircraft(account_name: str, container_name: str) -> dict[str, o
             "updated_at": None,
             "account_name": account_name,
             "container_name": container_name,
-            "blob_name": azure_data.PROCESSED_BLOB_NAME,
+            "blob_name": exc.blob_name,
         }
     notice = None
     if frame.empty:
@@ -852,7 +852,7 @@ def cached_azure_aircraft(account_name: str, container_name: str) -> dict[str, o
         "updated_at": updated,
         "account_name": account_name,
         "container_name": container_name,
-        "blob_name": azure_data.PROCESSED_BLOB_NAME,
+        "blob_name": blob_name,
     }
 
 

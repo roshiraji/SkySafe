@@ -9,7 +9,7 @@ $destinationRoot = Join-Path $functionRoot "vendor\src"
 
 $packages = @(
     @{ Name = "ingestion"; Files = @("opensky_client.py", "__init__.py") },
-    @{ Name = "processing"; Files = @("aircraft_processor.py", "__init__.py") }
+    @{ Name = "processing"; Files = @("aircraft_processor.py", "incremental.py", "__init__.py") }
 )
 
 foreach ($package in $packages) {

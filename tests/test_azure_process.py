@@ -61,26 +61,98 @@ def _payload(when: int, states: list) -> bytes:
 
 
 class MemoryStore:
-    """In-memory stand-in for the raw and processed containers."""
+    """In-memory stand-in for the raw and processed containers.
+
+    The legacy ``aircraft.parquet`` bytes stay in ``legacy_parquet``. Incremental
+    runs write version blobs and ``current.json`` instead.
+    """
 
     def __init__(self, snapshots: dict[str, bytes | Exception] | None = None) -> None:
         self.account_name = "stskysafedev"
         self.processed_container = "processed-aircraft"
-        self.snapshots = {} if snapshots is None else snapshots
-        self.parquet = OLD_PARQUET
+        self.snapshots = {} if snapshots is None else dict(snapshots)
+        self.snapshot_etags = {name: f"etag:{name}" for name in self.snapshots}
+        self.legacy_parquet = OLD_PARQUET
+        self.blobs: dict[str, bytes] = {}
+        self.blob_etags: dict[str, str] = {}
         self.locked = False
         self.held = False
         self.uploads = 0
+        self.commits = 0
+        self.downloads: list[str] = []
         self.fail_upload = False
+        self.fail_pointer = False
+        self._etag_serial = 0
 
     def list_snapshot_names(self) -> list[str]:
-        return sorted(self.snapshots)
+        return [entry.name for entry in self.list_snapshot_entries()]
+
+    def list_snapshot_entries(self):
+        from processed_store import RawSnapshot
+
+        entries = []
+        for name in sorted(self.snapshots):
+            value = self.snapshots[name]
+            size = len(value) if isinstance(value, (bytes, bytearray)) else 0
+            entries.append(RawSnapshot(name, self.snapshot_etags.get(name, f"etag:{name}"), size))
+        return entries
 
     def download_snapshot(self, name: str) -> bytes:
+        self.downloads.append(name)
         value = self.snapshots[name]
         if isinstance(value, Exception):
             raise value
         return value
+
+    def processed_exists(self, name: str) -> bool:
+        return name in self.blobs
+
+    def download_processed(self, name: str) -> tuple[bytes, str]:
+        if name not in self.blobs:
+            raise FileNotFoundError(name)
+        return self.blobs[name], self.blob_etags[name]
+
+    def upload_processed(self, name: str, content: bytes, content_type: str) -> None:
+        del content_type
+        if self.fail_upload:
+            raise RuntimeError("upload failed")
+        self.uploads += 1
+        self._etag_serial += 1
+        self.blobs[name] = content
+        self.blob_etags[name] = f"blob-etag-{self._etag_serial}"
+
+    def commit_pointer(self, content: bytes, expected_etag: str | None) -> None:
+        if self.fail_pointer:
+            raise RuntimeError("pointer failed")
+        current = self.blob_etags.get("current.json")
+        if expected_etag is None:
+            if current is not None:
+                from processed_store import PointerConflict
+
+                raise PointerConflict("current.json already exists.")
+        elif current != expected_etag:
+            from processed_store import PointerConflict
+
+            raise PointerConflict("current.json was updated by another run.")
+        self.uploads += 1
+        self.commits += 1
+        self._etag_serial += 1
+        self.blobs["current.json"] = content
+        self.blob_etags["current.json"] = f"blob-etag-{self._etag_serial}"
+
+    def list_version_ids(self) -> list[str]:
+        found = set()
+        for name in self.blobs:
+            parts = name.split("/")
+            if len(parts) >= 2 and parts[0] == "versions" and parts[1]:
+                found.add(parts[1])
+        return sorted(found)
+
+    def delete_version(self, version_id: str) -> None:
+        prefix = f"versions/{version_id}/"
+        for name in [name for name in self.blobs if name.startswith(prefix)]:
+            del self.blobs[name]
+            self.blob_etags.pop(name, None)
 
     def acquire_lock(self):
         if self.locked:
@@ -95,11 +167,13 @@ class MemoryStore:
         assert lease == "lease-1"
         self.held = False
 
-    def upload_parquet(self, content: bytes) -> None:
-        if self.fail_upload:
-            raise RuntimeError("upload failed")
-        self.uploads += 1
-        self.parquet = content
+    @property
+    def parquet(self) -> bytes:
+        pointer = self.blobs.get("current.json")
+        if pointer is None:
+            return self.legacy_parquet
+        payload = json.loads(pointer)
+        return self.blobs[payload["parquet_blob"]]
 
 
 def test_rebuild_uses_processor_and_writes_dashboard_columns() -> None:
@@ -121,7 +195,7 @@ def test_rebuild_uses_processor_and_writes_dashboard_columns() -> None:
     assert result.status == "written"
     assert result.snapshots_read == 2
     assert result.output_rows == 2
-    assert store.uploads == 1
+    assert store.commits == 1
     assert store.held is False
     frame = pd.read_parquet(io.BytesIO(store.parquet), engine="pyarrow")
     assert set(CHANGE_COLUMNS).issubset(frame.columns)
@@ -222,14 +296,27 @@ def test_missing_aircraft_fields_do_not_fail_the_job() -> None:
     assert pd.isna(missing["speed_knots"])
 
 
-def test_empty_input_preserves_existing_parquet() -> None:
+def test_empty_snapshot_is_recorded_without_touching_legacy_parquet() -> None:
     store = MemoryStore({"states_empty.json": _payload(1_700_000_000, [])})
 
     result = run_scheduled_processing(store=store, max_snapshots=10, max_bytes=1_000_000)
 
-    assert result.status == "skipped_empty"
-    assert store.parquet == OLD_PARQUET
-    assert store.uploads == 0
+    assert result.status == "written"
+    assert result.output_rows == 0
+    assert result.snapshots_read == 1
+    assert store.legacy_parquet == OLD_PARQUET
+    assert store.commits == 1
+    manifest = json.loads(store.blobs[json.loads(store.blobs["current.json"])["manifest_blob"]])
+    assert manifest["snapshots"] == [
+        {"empty": True, "etag": "etag:states_empty.json", "name": "states_empty.json", "observations": 0}
+    ]
+
+    second = run_scheduled_processing(store=store, max_snapshots=10, max_bytes=1_000_000)
+
+    assert second.status == "unchanged"
+    assert second.snapshots_read == 0
+    assert store.commits == 1
+    assert store.downloads == ["states_empty.json"]
 
 
 def test_download_failure_preserves_existing_parquet() -> None:
@@ -261,7 +348,7 @@ def test_upload_failure_preserves_existing_parquet() -> None:
     assert store.held is False
 
 
-def test_budget_limit_preserves_existing_parquet() -> None:
+def test_snapshot_budget_publishes_a_prefix() -> None:
     store = MemoryStore(
         {
             "states_a.json": _payload(1_700_000_000, [_state("abc123", when=1_700_000_000)]),
@@ -269,11 +356,22 @@ def test_budget_limit_preserves_existing_parquet() -> None:
         }
     )
 
-    with pytest.raises(ProcessingBudgetError):
-        run_scheduled_processing(store=store, max_snapshots=1, max_bytes=1_000_000)
+    result = run_scheduled_processing(store=store, max_snapshots=1, max_bytes=1_000_000)
 
-    assert store.parquet == OLD_PARQUET
-    assert store.uploads == 0
+    assert result.status == "partial"
+    assert result.snapshots_read == 1
+    assert result.snapshots_pending == 1
+    assert result.output_rows == 1
+    assert store.legacy_parquet == OLD_PARQUET
+    frame = pd.read_parquet(io.BytesIO(store.parquet), engine="pyarrow")
+    assert list(frame["source_snapshot"]) == ["states_a.json"]
+
+    finished = run_scheduled_processing(store=store, max_snapshots=1, max_bytes=1_000_000)
+
+    assert finished.status == "written"
+    assert finished.output_rows == 2
+    assert finished.snapshots_read == 1
+    assert store.downloads == ["states_a.json", "states_b.json"]
 
 
 def test_second_run_does_not_overwrite_while_locked() -> None:

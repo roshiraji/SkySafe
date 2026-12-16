@@ -1,4 +1,4 @@
-"""Read raw OpenSky snapshots and publish one processed Parquet blob.
+"""Read raw OpenSky snapshots and publish a versioned processed dataset.
 
 Authentication uses DefaultAzureCredential:
 
@@ -6,14 +6,17 @@ Authentication uses DefaultAzureCredential:
 - In the Function App, the system-assigned managed identity is used.
 
 No storage account key or connection string is read by this module.
+The scheduled job does not replace the legacy ``aircraft.parquet`` blob.
 """
 
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from typing import Any
 
-from azure.core.exceptions import HttpResponseError, ResourceExistsError
+from azure.core import MatchConditions
+from azure.core.exceptions import HttpResponseError, ResourceExistsError, ResourceNotFoundError
 from azure.identity import DefaultAzureCredential
 from azure.storage.blob import BlobServiceClient, ContentSettings
 
@@ -22,11 +25,29 @@ class ProcessedStoreConfigError(RuntimeError):
     """Raised when the storage account or containers are not configured."""
 
 
+class PointerConflict(RuntimeError):
+    """The committed dataset pointer changed after this run read it."""
+
+
+@dataclass(frozen=True)
+class RawSnapshot:
+    """One raw JSON blob listed from the raw container."""
+
+    name: str
+    etag: str
+    size_bytes: int
+
+
 class ProcessedDatasetStore:
-    """Blob Storage access for one full rebuild of ``aircraft.parquet``."""
+    """Blob Storage access for incremental publication of the processed table.
+
+    ``OUTPUT_BLOB`` remains the legacy Parquet name. Incremental runs write
+    ``versions/<id>/`` and ``current.json`` instead of replacing it.
+    """
 
     OUTPUT_BLOB = "aircraft.parquet"
     LOCK_BLOB = "aircraft.processing.lock"
+    POINTER_BLOB = "current.json"
 
     def __init__(
         self,
@@ -68,18 +89,45 @@ class ProcessedDatasetStore:
         )
 
     def list_snapshot_names(self) -> list[str]:
+        return [entry.name for entry in self.list_snapshot_entries()]
+
+    def list_snapshot_entries(self) -> list[RawSnapshot]:
         container = self._service.get_container_client(self.raw_container)
-        names = [
-            blob.name
-            for blob in container.list_blobs(name_starts_with="states_")
-            if str(blob.name).endswith(".json")
-        ]
-        names.sort()
-        return names
+        entries = []
+        for blob in container.list_blobs(name_starts_with="states_"):
+            name = str(blob.name)
+            if not name.endswith(".json"):
+                continue
+            entries.append(
+                RawSnapshot(
+                    name=name,
+                    etag="" if blob.etag is None else str(blob.etag),
+                    size_bytes=int(blob.size or 0),
+                )
+            )
+        entries.sort(key=lambda entry: entry.name)
+        return entries
 
     def download_snapshot(self, name: str) -> bytes:
         blob = self._service.get_blob_client(container=self.raw_container, blob=name)
         return blob.download_blob().readall()
+
+    def download_processed(self, name: str) -> tuple[bytes, str]:
+        """Return processed-container bytes and the blob ETag."""
+
+        blob = self._service.get_blob_client(container=self.processed_container, blob=name)
+        properties = blob.get_blob_properties()
+        content = blob.download_blob().readall()
+        etag = "" if properties.etag is None else str(properties.etag)
+        return content, etag
+
+    def processed_exists(self, name: str) -> bool:
+        blob = self._service.get_blob_client(container=self.processed_container, blob=name)
+        try:
+            blob.get_blob_properties()
+        except ResourceNotFoundError:
+            return False
+        return True
 
     def acquire_lock(self) -> Any | None:
         """Hold the processing lock, or return None when another run holds it.
@@ -110,18 +158,73 @@ class ProcessedDatasetStore:
     def release_lock(self, lease: Any) -> None:
         lease.release()
 
-    def upload_parquet(self, content: bytes) -> None:
-        """Replace ``aircraft.parquet`` only after the full file is in memory.
+    def upload_processed(self, name: str, content: bytes, content_type: str) -> None:
+        """Write one versioned blob. This does not update ``current.json``."""
 
-        ``upload_blob`` commits the new bytes as one blob, so a failed request
-        leaves the previous Parquet file in place.
-        """
-        blob = self._service.get_blob_client(
-            container=self.processed_container,
-            blob=self.OUTPUT_BLOB,
-        )
+        blob = self._service.get_blob_client(container=self.processed_container, blob=name)
         blob.upload_blob(
             content,
             overwrite=True,
-            content_settings=ContentSettings(content_type="application/vnd.apache.parquet"),
+            content_settings=ContentSettings(content_type=content_type),
+        )
+
+    def commit_pointer(self, content: bytes, expected_etag: str | None) -> None:
+        """Point ``current.json`` at a version that is already uploaded.
+
+        ``expected_etag`` is None only for the first pointer. A later commit
+        uses the ETag read at the start of the run. A mismatch leaves the
+        previous pointer in place.
+        """
+
+        blob = self._service.get_blob_client(
+            container=self.processed_container,
+            blob=self.POINTER_BLOB,
+        )
+        settings = ContentSettings(content_type="application/json")
+        try:
+            if expected_etag is None:
+                blob.upload_blob(content, overwrite=False, content_settings=settings)
+            else:
+                blob.upload_blob(
+                    content,
+                    overwrite=True,
+                    content_settings=settings,
+                    etag=expected_etag,
+                    match_condition=MatchConditions.IfNotModified,
+                )
+        except ResourceExistsError as exc:
+            raise PointerConflict("current.json already exists.") from exc
+        except HttpResponseError as exc:
+            if getattr(exc, "status_code", None) in {409, 412}:
+                raise PointerConflict("current.json was updated by another run.") from exc
+            raise
+
+    def list_version_ids(self) -> list[str]:
+        container = self._service.get_container_client(self.processed_container)
+        found: set[str] = set()
+        for blob in container.list_blobs(name_starts_with="versions/"):
+            parts = str(blob.name).split("/")
+            if len(parts) >= 2 and parts[1]:
+                found.add(parts[1])
+        return sorted(found)
+
+    def delete_version(self, version_id: str) -> None:
+        """Remove one old version. The legacy Parquet blob is not addressed."""
+
+        container = self._service.get_container_client(self.processed_container)
+        prefix = f"versions/{version_id}/"
+        for blob in container.list_blobs(name_starts_with=prefix):
+            container.delete_blob(blob.name)
+
+    def upload_parquet(self, content: bytes) -> None:
+        """Replace the legacy ``aircraft.parquet`` blob.
+
+        The incremental job does not call this. It is kept so a reviewed
+        one-time copy can still target the old name explicitly.
+        """
+
+        self.upload_processed(
+            self.OUTPUT_BLOB,
+            content,
+            "application/vnd.apache.parquet",
         )

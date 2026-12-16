@@ -1,6 +1,6 @@
 # SkySafe
 
-SkySafe ingests aircraft state vectors from the [OpenSky Network](https://opensky-network.org/) REST API for a configurable geographic bounding box, cleans those snapshots, and displays the saved results. The default box is Palm Beach County, Florida. A timer function in Azure uploads raw snapshots to Blob Storage. A second timer function, implemented locally and not yet published, rebuilds the processed Parquet dataset from those snapshots.
+SkySafe ingests aircraft state vectors from the [OpenSky Network](https://opensky-network.org/) REST API for a configurable geographic bounding box, cleans those snapshots, and displays the saved results. The default box is Palm Beach County, Florida. A timer function in Azure uploads raw snapshots to Blob Storage. A second timer function, implemented locally and not yet published, applies new snapshots to a versioned processed dataset. The design is in `docs/incremental_processing.md`.
 
 Anomaly screens run locally on the saved table. They are experimental and are not an aviation safety system. Processing converts units and calculates changes between saved observations. It does not label aircraft or predict outcomes.
 
@@ -144,7 +144,7 @@ PYTHONPATH=src python -m processing.aircraft_processor
 The dashboard shows saved aircraft observations. It is not a live track. The sidebar **Data Source** control chooses one of two tables, and every page uses that table:
 
 - **Local Parquet** reads `data/processed/aircraft.parquet`. This is the default.
-- **Azure Blob Storage** downloads `aircraft.parquet` from `stskysafedev/processed-aircraft`.
+- **Azure Blob Storage** reads `current.json` in `stskysafedev/processed-aircraft` and downloads the Parquet file that pointer names. When `current.json` is absent, it reads the legacy blob `aircraft.parquet`. A pointer that exists but cannot be read does not fall back to the legacy blob.
 
 Set `SKYSAFE_DATA_SOURCE=azure` before launch only when the page should open on the blob. Any other value, including an unset variable, opens the local file. Azure mode does not switch back to the local file when a download fails.
 
@@ -188,7 +188,7 @@ The same launch works without activating the environment first:
 
 Streamlit opens http://localhost:8501. Stop it with Ctrl+C.
 
-If Azure mode says credentials are unavailable, run `az login` again and click **Refresh Data**. A permission message means the signed-in account needs Storage Blob Data Reader on `processed-aircraft`. A missing-blob message means the processing function has not written `aircraft.parquet` yet. A corrupt-file message means the download succeeded and the bytes were not a Parquet table. The local file missing message stays on Local Parquet and does not imply an Azure failure.
+If Azure mode says credentials are unavailable, run `az login` again and click **Refresh Data**. A permission message means the signed-in account needs Storage Blob Data Reader on `processed-aircraft`. A missing-blob message means neither `current.json` nor the legacy `aircraft.parquet` blob is available. A corrupt-file message means the download succeeded and the bytes were not a Parquet table. If `current.json` is present but unreadable, the page reports that and does not open the legacy blob. The local file missing message stays on Local Parquet and does not imply an Azure failure.
 
 ## Azure Functions ingestion
 
@@ -203,7 +203,7 @@ Three different checks are easy to mix up:
 | Automated tests | 72 pytest tests passed. OpenSky and Blob Storage are mocked. These tests do not call the network. |
 | Local ingestion | Succeeded with Azure Functions Core Tools 4.16.0, the Python 3.12 virtual environment in `azure_functions/.venv`, and Azurite. A manual trigger of `ingest_opensky_states` retrieved 4 state vectors. Blob Storage returned HTTP 201 for `states_20261114T005615733086Z.json`. |
 | Cloud ingestion | Published to `func-skysafe-rrajimon`. The timer fired at 01:30:00 UTC on 14 November 2026 and wrote `states_20261114T013000044556Z.json` to `raw-aircraft`. The deployed schedule is `0 */30 * * * *`. |
-| Cloud processing | Implemented and tested locally. It has not been published, and `processed-aircraft` does not yet receive `aircraft.parquet` from Azure. |
+| Cloud processing | Incremental processing is implemented and tested locally. It has not been published. The legacy `aircraft.parquet` blob is left in place. See `docs/incremental_processing.md`. |
 
 ### Architecture
 
@@ -373,13 +373,11 @@ az storage blob list --account-name stskysafedev --container-name raw-aircraft -
 
 ## Azure Functions processing
 
-`process_aircraft_snapshots` is a second timer in the same Function App. It does not call OpenSky. Once published, it will read every `states_*.json` blob from `raw-aircraft`, reuse `transform_aircraft_frame()` from `src/processing/aircraft_processor.py`, and write `processed-aircraft/aircraft.parquet`. The local command `python -m processing.aircraft_processor` still reads `data/raw` and writes `data/processed/aircraft.parquet`.
+`process_aircraft_snapshots` is a second timer in the same Function App. It does not call OpenSky. It lists `states_*.json` in `raw-aircraft`, downloads snapshots that are new or whose ETag changed, and commits `versions/<version-id>/aircraft.parquet`, `versions/<version-id>/manifest.json`, and `current.json`. It does not replace the legacy `aircraft.parquet` blob. The local command `python -m processing.aircraft_processor` still reads `data/raw` and writes `data/processed/aircraft.parquet`.
 
-A full rebuild is practical for this prototype. The deployed ingestion schedule stores about 48 snapshots per day. A month is roughly 1,400 small JSON files, on the order of 15 MB, and the resulting table is tens of thousands of rows. That fits a 512 MB Flex Consumption instance. The job refuses the rebuild, and leaves the existing Parquet blob untouched, when it finds more than 2,000 snapshots or more than 64 MB of JSON. Those limits are `PROCESSING_MAX_SNAPSHOTS` and `PROCESSING_MAX_BYTES`. An incremental rebuild would be the next step only if the archive grows past that budget.
+The full design, manifest, migration, and benchmark are in `docs/incremental_processing.md`. Per-run limits replace the old whole-archive cap of 2,000 snapshots and 64 MiB. Defaults are 200 snapshots, 8 MiB of raw JSON, a 64 MiB Parquet file, 250,000 rows, and 480 seconds. A run that cannot acquire the lease, or that fails before the pointer update, leaves the previous committed dataset readable. The lease is still `aircraft.processing.lock` for 60 seconds, renewed while snapshots are read. `host.json` still allows a function to run for up to 10 minutes.
 
-The rebuild downloads every snapshot, parses it, and builds the Parquet file in memory. The upload happens after that file is complete. A download error, a size-limit refusal, or an upload error does not replace `aircraft.parquet`. Malformed JSON is skipped and counted. Empty snapshots add no rows. If the valid rows are empty, the existing Parquet file is left as it is. A lease on `aircraft.processing.lock` stops a second run from writing at the same time. The lease lasts 60 seconds and is renewed while snapshots are still being read. If a run is interrupted, the lease expires and a later run can start. `host.json` allows a function to run for up to 10 minutes. Ingestion still finishes in a few seconds; the longer limit gives the rebuild time to download the saved JSON.
-
-Rows without an ICAO24 are dropped. Observations are ordered by ICAO24 and position time before changes are calculated. Duplicate rows with the same ICAO24, position time, longitude, and latitude keep the first copy. The 60-second rule for `calculated_vertical_rate_fpm` is unchanged.
+Rows without an ICAO24 are dropped. Observations are ordered by ICAO24 and position time before changes are calculated. Inside one snapshot, duplicate positions keep the first copy. The same position from another snapshot is kept. The 60-second rule for `calculated_vertical_rate_fpm` is unchanged. A gap longer than 60 seconds, including the usual 30-minute gap between cloud snapshots, does not produce a vertical rate.
 
 ### Schedules
 
@@ -388,7 +386,7 @@ Rows without an ICAO24 are dropped. Observations are ordered by ICAO24 and posit
 | `ingest_opensky_states` | `OPENSKY_SCHEDULE=0 */30 * * * *` | Second 0, every 30 minutes, UTC. This is the setting on the Function App. |
 | `process_aircraft_snapshots` | `PROCESSING_SCHEDULE=0 10 * * * *` | Second 0, minute 10, every hour, UTC. Not published yet. |
 
-A snapshot taken at 00:30 UTC is included in the 01:10 UTC rebuild. A snapshot taken at 01:00 UTC is included in that same rebuild.
+A snapshot taken at 00:30 UTC is included in the 01:10 UTC run. A snapshot taken at 01:00 UTC is included in that same run when it fits the per-run budget. A larger backlog continues on the next hour.
 
 ### Run processing locally
 
@@ -399,7 +397,13 @@ $env:PYTHONPATH = "src"
 .\.venv\Scripts\python.exe -m processing.aircraft_processor
 ```
 
-The automated tests rebuild from fake snapshots and do not read or write Azure:
+The automated tests use fake snapshots and do not read or write Azure. A local timing comparison is:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark_incremental.py
+```
+
+Run the suite with:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest
@@ -414,7 +418,7 @@ The automated tests rebuild from fake snapshots and do not read or write Azure:
 | `AZURE_PROCESSED_CONTAINER` | `processed-aircraft`. Add this before publishing the processor. |
 | `PROCESSING_SCHEDULE` | `0 10 * * * *`. Add this before publishing. A missing schedule setting can stop the Function App from indexing `ingest_opensky_states` as well. |
 
-The managed identity already has **Storage Blob Data Contributor** on `raw-aircraft`. Processing also needs **Storage Blob Data Contributor** on `processed-aircraft`, so it can write `aircraft.parquet` and the lock blob. Do not grant that role until you approve the cloud change. Host storage remains the separate account `rgskysafedev819c` through `AzureWebJobsStorage`. Do not point that setting at the aircraft containers.
+The managed identity already has **Storage Blob Data Contributor** on `raw-aircraft`. Processing also needs **Storage Blob Data Contributor** on `processed-aircraft`, so it can write versioned files, `current.json`, and the lock blob. Do not grant that role until you approve the cloud change. Host storage remains the separate account `rgskysafedev819c` through `AzureWebJobsStorage`. Do not point that setting at the aircraft containers.
 
 `pandas==3.1.1` and `pyarrow==26.0.1` are in `azure_functions/requirements.txt`. Both provide Python 3.12 wheels. Install them in `azure_functions\.venv`, not in the repository-root environment when that environment is Python 3.13 or newer. `azure-functions==1.26.0` still requires Python 3.10, 3.11, or 3.12.
 
@@ -424,23 +428,13 @@ The managed identity already has **Storage Blob Data Contributor** on `raw-aircr
 az storage blob list --account-name stskysafedev --container-name processed-aircraft --auth-mode login --query "[].{name:name, modified:properties.lastModified}" -o table
 ```
 
-A successful run logs how many snapshots were read, how many malformed snapshots were skipped, and how many rows were written. The blob name is `aircraft.parquet`.
+A successful run logs how many snapshots were read, how many malformed snapshots were skipped, how many rows were written, and which version was committed. `aircraft.parquet` remains the legacy blob. The committed name is `current.json`.
 
 ### Known limitations
 
 Ingestion every 30 minutes does not produce the one-minute history the vertical-rate calculation expects. `calculated_vertical_rate_fpm` is present only when two positions for the same aircraft are more than 0 seconds apart and at most 60 seconds apart. Consecutive cloud snapshots are normally 30 minutes apart, so that column is usually empty. `altitude_change_ft` and `speed_change_knots` are still the difference between the two saved points. That difference is not a continuous flight. The anomaly models do not turn that gap into a vertical rate. The dashboard still splits history charts at gaps longer than 30 minutes.
 
-The processor rebuilds the whole table. It does not append one snapshot to the previous Parquet file. Two runs cannot write at once, but a run that exceeds the snapshot or byte budget leaves the previous file unchanged and reports a failed execution. `PROCESSING_MAX_SNAPSHOTS` defaults to 2,000 files and `PROCESSING_MAX_BYTES` defaults to 64 MiB. At the deployed 30-minute schedule that cap is about 41 days of snapshots. This change is not implemented. A later incremental design would:
-
-1. Store the snapshot file name on each processed row, plus a small manifest blob of snapshot names already included in `aircraft.parquet`.
-2. On each run, list `states_*.json` and download only names that are not in the manifest.
-3. Keep the existing lease. If the new snapshots exceed a per-run budget, leave the current Parquet unchanged.
-4. Convert the new snapshots with the same record parser, append them, and drop duplicates on ICAO24, position time, longitude, and latitude.
-5. Recompute altitude change, speed change, and the 60-second vertical rate only for ICAO24 values that appear in the new snapshots. Do not widen the 60-second rule to the 30-minute gap.
-6. Write the new Parquet to a temporary blob, then copy it over `aircraft.parquet` only after the frame and manifest are complete. A failed run deletes the temporary blob and keeps the previous file.
-7. Raise the 2,000-file full rebuild only as a stopgap. The incremental path is what keeps the archive usable after the cap.
-
-Do not deploy that design until it is reviewed. The current function still refuses a full rebuild above the cap and leaves the existing blob in place.
+Incremental processing still reads and rewrites the consolidated Parquet file. It is not a partitioned data lake. Two runs cannot write at once. A run that fails before updating `current.json` leaves the previous version in place. The current version and the one before it are retained. Details, rollback, and the local benchmark are in `docs/incremental_processing.md`. Do not deploy this function until that migration has been reviewed.
 
 ## Hybrid anomaly detection
 

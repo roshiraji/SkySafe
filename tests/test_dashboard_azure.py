@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,14 +51,24 @@ class FakeBlob:
 
 
 class FakeService:
-    def __init__(self, blob: FakeBlob) -> None:
+    def __init__(self, blob: FakeBlob, *, missing: set[str] | None = None, blobs: dict | None = None) -> None:
         self.blob = blob
+        self.missing = set() if missing is None else missing
+        self.blobs = blobs
         self.container = None
         self.name = None
+        self.names: list[str] = []
 
     def get_blob_client(self, container: str, blob: str) -> FakeBlob:
         self.container = container
         self.name = blob
+        self.names.append(blob)
+        if self.blobs is not None and blob in self.blobs:
+            return self.blobs[blob]
+        if blob in self.missing:
+            error = ResourceNotFoundError(message="missing")
+            error.error_code = "BlobNotFound"
+            return FakeBlob(error=error)
         return self.blob
 
 
@@ -87,7 +98,7 @@ def _sample_frame() -> pd.DataFrame:
 def test_download_reads_the_processed_blob_and_parses_parquet() -> None:
     content = _parquet_bytes(_sample_frame())
     blob = FakeBlob(content)
-    service = FakeService(blob)
+    service = FakeService(blob, missing={"current.json"})
 
     downloaded, modified = azure_data.download_aircraft_parquet(
         service_client=service,
@@ -212,3 +223,72 @@ def test_sidebar_defaults_to_local_and_can_refresh() -> None:
     app.sidebar.button[0].click().run()
     assert not app.exception
     assert app.sidebar.radio[0].value == LOCAL_SOURCE
+
+
+def _pointer(parquet_blob: str) -> bytes:
+    return json.dumps(
+        {
+            "schema": 1,
+            "version_id": "v1",
+            "parquet_blob": parquet_blob,
+            "manifest_blob": "versions/v1/manifest.json",
+        }
+    ).encode("utf-8")
+
+
+def test_committed_pointer_is_read_instead_of_legacy_parquet() -> None:
+    content = _parquet_bytes(_sample_frame())
+    version = "versions/v1/aircraft.parquet"
+    service = FakeService(
+        FakeBlob(b"legacy-parquet"),
+        blobs={
+            "current.json": FakeBlob(_pointer(version)),
+            version: FakeBlob(content),
+        },
+    )
+
+    downloaded, modified, blob_name = azure_data.download_committed_dataset(
+        service_client=service,
+        account_name="stskysafedev",
+        container_name="processed-aircraft",
+    )
+
+    assert blob_name == version
+    assert downloaded == content
+    assert modified == UPDATED
+    assert service.names == ["current.json", version]
+
+
+def test_corrupt_pointer_does_not_fall_back_to_legacy_parquet() -> None:
+    service = FakeService(
+        FakeBlob(_parquet_bytes(_sample_frame())),
+        blobs={"current.json": FakeBlob(b"not-json")},
+    )
+
+    with pytest.raises(AzureDataError, match="Legacy aircraft.parquet was not read"):
+        azure_data.download_committed_dataset(
+            service_client=service,
+            account_name="stskysafedev",
+            container_name="processed-aircraft",
+        )
+
+    assert service.names == ["current.json"]
+
+
+def test_unreadable_committed_version_does_not_fall_back_to_legacy_parquet() -> None:
+    version = "versions/missing/aircraft.parquet"
+    service = FakeService(
+        FakeBlob(_parquet_bytes(_sample_frame())),
+        blobs={"current.json": FakeBlob(_pointer(version))},
+        missing={version},
+    )
+
+    with pytest.raises(AzureDataError, match="Legacy aircraft.parquet was not read"):
+        azure_data.download_committed_dataset(
+            service_client=service,
+            account_name="stskysafedev",
+            container_name="processed-aircraft",
+        )
+
+    assert "aircraft.parquet" not in service.names
+    assert service.names == ["current.json", version]
