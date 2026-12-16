@@ -95,6 +95,36 @@ def _sample_frame() -> pd.DataFrame:
     )
 
 
+def test_bootstrap_checkpoint_is_invisible_to_dashboard_and_training_loader() -> None:
+    content = _parquet_bytes(_sample_frame())
+    legacy = FakeBlob(content)
+    service = FakeService(
+        legacy,
+        blobs={
+            "bootstrap.json": FakeBlob(
+                b'{"schema": 1, "parquet_blob": "bootstrap/versions/v1/aircraft.parquet"}\n'
+            ),
+            "bootstrap/versions/v1/aircraft.parquet": FakeBlob(b"partial-bootstrap-bytes"),
+            "aircraft.parquet": legacy,
+        },
+        missing={"current.json"},
+    )
+
+    downloaded, _modified, blob_name = azure_data.download_committed_dataset(
+        service_client=service,
+        account_name="stskysafedev",
+        container_name="processed-aircraft",
+    )
+
+    assert blob_name == "aircraft.parquet"
+    assert downloaded == content
+    assert service.names == ["current.json", "aircraft.parquet"]
+    trainer = (ROOT / "scripts" / "train_anomaly_models.py").read_text(encoding="utf-8")
+    assert "download_committed_dataset" in trainer
+    assert "does not read" in trainer
+    assert "bootstrap.json" in trainer
+
+
 def test_download_reads_the_processed_blob_and_parses_parquet() -> None:
     content = _parquet_bytes(_sample_frame())
     blob = FakeBlob(content)

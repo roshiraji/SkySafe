@@ -10,19 +10,24 @@ The processed table did not record which raw file a row came from. Duplicate pos
 
 ## New architecture
 
-Each run lists the raw container and compares blob names and ETags with a manifest. It downloads only snapshots that are missing from the manifest or whose ETag changed. It loads the committed Parquet file, merges those snapshots, recalculates trajectory columns for the affected aircraft, and publishes a new version. When nothing changed, the run returns without uploading.
+Each run lists the raw container and compares blob names and ETags with a manifest. It downloads only snapshots that are missing from the manifest or whose ETag changed. When `current.json` is absent, it loads the table named by `bootstrap.json`, or an empty table on the first run. When `current.json` exists, it loads that committed table. It merges the new snapshots, recalculates trajectory columns for the affected aircraft, and writes a new version. When nothing changed, the run returns without uploading.
 
-Publication uses three names in `processed-aircraft`:
+Publication uses these names in `processed-aircraft`:
 
 | Blob | Role |
 | --- | --- |
-| `versions/<version-id>/aircraft.parquet` | The table for that version. |
-| `versions/<version-id>/manifest.json` | The raw snapshots included in that table. |
+| `bootstrap/versions/<version-id>/aircraft.parquet` | Private table while the raw archive is still being caught up. |
+| `bootstrap/versions/<version-id>/manifest.json` | Snapshots applied to that private table. |
+| `bootstrap.json` | Pointer to the latest private table. Dashboard and training readers do not open it. |
+| `versions/<version-id>/aircraft.parquet` | The table for a committed version. |
+| `versions/<version-id>/manifest.json` | The raw snapshots included in that committed table. |
 | `current.json` | The pointer to the committed version. |
 
-Both version files are uploaded and read back before `current.json` is updated. The pointer write is conditional. The first pointer is created only if `current.json` is absent. A later pointer write sends the ETag read at the start of the run and succeeds only if that ETag still matches. A conflict leaves the previous pointer in place.
+Both files for a version are uploaded and read back before the pointer that names them is updated. `bootstrap.json` and `current.json` use the same conditional write. The first copy of each blob is created only when it is absent. A later write sends the ETag read at the start of the run and succeeds only if that ETag still matches. A conflict leaves the previous blob in place.
 
-The legacy blob `aircraft.parquet` is not replaced. Readers use `current.json` when it exists. When that blob is absent, they read `aircraft.parquet`. When `current.json` exists but cannot be parsed, or the version it names cannot be read, readers raise an error and do not open the legacy blob.
+`current.json` is created only after bootstrap validation succeeds. A partial batch, a snapshot limit, a byte limit, a row limit, a time limit, a failed download, or a malformed snapshot does not create it. While it is absent, the dashboard and `scripts/train_anomaly_models.py` keep reading `aircraft.parquet`.
+
+The legacy blob `aircraft.parquet` is not replaced. Readers use `current.json` when it exists. When that blob is absent, they read `aircraft.parquet`. They do not read `bootstrap.json`. When `current.json` exists but cannot be parsed, or the version it names cannot be read, readers raise an error and do not open the legacy blob.
 
 The timer schedule is unchanged: ingestion at second 0 every 30 minutes, processing at second 0 of minute 10 every hour.
 
@@ -74,13 +79,31 @@ Trajectory columns are cleared and recalculated for every aircraft that gained o
 
 ## Checkpointing and idempotency
 
-The manifest is the checkpoint. A snapshot is checkpointed only when its version is the one named by `current.json`. Uploading a version that never becomes current does not count as processed.
+Before `current.json` exists, `bootstrap.json` is the checkpoint. A snapshot is checkpointed when a bootstrap version that contains it is named by `bootstrap.json`. The next hour loads that manifest and downloads only names that are missing or whose ETag changed. Restarting the Function App does not clear `bootstrap.json`. The lease expires after 60 seconds, and the following run continues from the checkpoint.
+
+`bootstrap.json` is schema version 1:
+
+```json
+{
+  "schema": 1,
+  "version_id": "20261216T031000000000Z-ab12cd34",
+  "parquet_blob": "bootstrap/versions/20261216T031000000000Z-ab12cd34/aircraft.parquet",
+  "manifest_blob": "bootstrap/versions/20261216T031000000000Z-ab12cd34/manifest.json",
+  "previous_version_id": "20261216T021000000000Z-00112233",
+  "observation_count": 4000,
+  "snapshot_count": 400,
+  "updated_at": "2026-12-16T03:10:00+00:00",
+  "pending_snapshot_count": 1141
+}
+```
+
+Uploading a bootstrap version that never becomes the blob named by `bootstrap.json` does not count as processed. A corrupt `bootstrap.json` is not replaced from `aircraft.parquet`, and it does not create `current.json`.
+
+After promotion, the manifest named by `current.json` is the checkpoint. A download error, a Parquet file over the output limit, a table over the row limit, or a pointer conflict does not move `current.json`. A read-back mismatch also refuses the pointer update. Failed validation refuses promotion and leaves the bootstrap checkpoint in place.
 
 The processing lease is unchanged: `aircraft.processing.lock`, 60 seconds, renewed while the run is reading, released at the end. If the process stops, the lease expires and a later run can start. A run that cannot acquire the lease returns without writing.
 
-A download error, a Parquet file over the output limit, a table over the row limit, or a pointer conflict does not move `current.json`. The previous committed version stays readable. A read-back mismatch also refuses the pointer update.
-
-After a successful pointer update, the run keeps the new version and the previous version. Older version prefixes under `versions/` are deleted. Two retained versions are the rollback window. Deletion happens only after the pointer commit. A failure to delete an old version does not undo the commit.
+After a successful `current.json` update, the run keeps the new version and the previous committed version. Older prefixes under `versions/` are deleted. Prefixes under `bootstrap/` are not part of that cleanup. They are removed only after `current.json` has been committed. If that cleanup fails, the next run that sees `current.json` tries the cleanup again. Two retained committed versions are the rollback window for incremental history. Deletion happens only after the pointer commit. A failure to delete an old version does not undo the commit.
 
 ## Data lineage
 
@@ -88,15 +111,27 @@ The row's `source_snapshot` value is the raw blob name. The manifest entry for t
 
 ## Migration
 
-Do not delete `aircraft.parquet`. The existing file does not identify every raw snapshot, so the first incremental runs rebuild history from the raw container rather than from that file.
+Do not delete `aircraft.parquet`. The existing file does not identify every raw snapshot, so bootstrap rebuilds history from the raw container rather than from that file. The job never uploads `aircraft.parquet`.
 
-The function is not deployed by this change. After a reviewed publish, each hourly run applies a bounded batch of pending snapshots. With the default limit of 200 snapshots per run, a 1,514-file archive would take eight runs to catch up if each file also fits the 8 MiB byte budget. That catch-up count is arithmetic on the previously reported archive size. It was not measured against Azure.
+A read-only inventory on 15 Dec 2026 listed **1,541** `states_*.json` blobs in `raw-aircraft`, **6,034,280 bytes** in total. The largest blob was 13,730 bytes, so none of them exceed the 8 MiB per-run byte limit. `processed-aircraft` contained `aircraft.parquet` at **1,413,734 bytes**, last modified **2026-12-16T02:10:44Z**, and the empty lock blob. There was no `current.json` and no `versions/` prefix. The dashboard had loaded that legacy file as 22,670 observations. This job does not require the new table to have that same row count. Positions that match across snapshots are kept.
 
-Before treating the new table as the source for anomaly work, compare its row count and a sample of aircraft with the legacy file. The saved Isolation Forest models are not retrained by processing or by the dashboard.
+With `PROCESSING_MAX_SNAPSHOTS` at 200, the starting archive takes **8 hourly runs** to land in one manifest. Runs 1 through 7 each checkpoint 200 of those files in `bootstrap.json` and do not create `current.json`. Run 8 reads the remaining 141 files from that inventory. About two new ingestion files arrive each hour and sort after the backlog, so they fit in the last batch unless a run stops early. The clock time from the first minute-10 execution to the eighth is **7 hours**. `current.json` appears at the end of the run whose fresh listing matches the manifest and whose validation passes. Until that log line, the dashboard continues to read `aircraft.parquet`.
 
-Rollback to the previous incremental version: call `republish_existing_version` with that version id and the current pointer ETag, while holding the processing lease. The version files must still be present. This does not rebuild rows.
+This duration is arithmetic on the 15 Dec 2026 inventory and the 200-snapshot cap. It was not executed against Azure.
 
-Rollback to the legacy file is an operator action: remove `current.json`. Readers use `aircraft.parquet` only when the pointer blob is absent. A pointer that is present but unreadable does not fall back.
+Before promotion, the run lists the raw container again. A new blob or a changed ETag stays pending and blocks promotion until that snapshot has been applied. Validation then checks:
+
+- Every listed snapshot name is in the manifest with the same ETag.
+- Manifest observation counts match the Parquet row count, per snapshot and in total.
+- Required dashboard and model columns are present, with numeric measurements, timestamp columns, boolean `on_ground`, and text `icao24` and `source_snapshot`.
+- At least one observation timestamp exists, and the earliest is not after the latest.
+- Latitude is within -90 to 90 and longitude is within -180 to 180 where a coordinate is present. Missing coordinates are allowed.
+- Measurement columns that are present are finite.
+- Every aircraft history agrees with the stored time gap, and `calculated_vertical_rate_fpm` follows the existing 60-second rule.
+
+An empty raw listing does not create `current.json`. A failed check leaves `bootstrap.json` in place and leaves `aircraft.parquet` as the readable dataset. The saved Isolation Forest models are not retrained. `source_snapshot` is not a model feature.
+
+After that first `current.json` write, later hours use the normal incremental path. A partial steady-state run can move `current.json`, because that version still contains the previously committed history plus the snapshots read in that run.
 
 ## Resource limits
 
@@ -108,7 +143,7 @@ These settings bound one execution. They do not cap the size of the raw archive.
 | `PROCESSING_MAX_BYTES` | 8 MiB | Raw JSON downloaded in one run. A single blob larger than this is skipped for that run. |
 | `PROCESSING_MAX_OUTPUT_BYTES` | 64 MiB | Versioned Parquet file. Over the limit, the pointer stays put. |
 | `PROCESSING_MAX_ROWS` | 250,000 | Rows in the merged table. Over the limit, the pointer stays put. |
-| `PROCESSING_MAX_SECONDS` | 480 | Wall time while reading snapshots. Snapshots already parsed in that run can still be published. |
+| `PROCESSING_MAX_SECONDS` | 480 | Wall time while reading snapshots. During bootstrap, snapshots already parsed are written to `bootstrap.json` and `current.json` is not created. After promotion, snapshots already parsed can be committed. |
 
 The Flex Consumption plan for this app is 512 MB. The consolidated Parquet file is still read into memory and written out again whenever new snapshots are applied. This is incremental raw processing, not a partitioned data lake. Steady-state runs still pay the cost of rewriting the accumulated table. They avoid re-downloading the raw archive.
 
@@ -134,21 +169,59 @@ A previous inventory reported about 1,514 raw snapshots and about 6 MB. That inv
 - The whole processed table is loaded and written on every run that applies snapshots.
 - Only the current version and the previous version are kept. Older versions are deleted after a successful commit.
 - A raw blob larger than `PROCESSING_MAX_BYTES` is skipped until the limit is raised or the blob is replaced with a smaller object. It is not marked processed.
-- Malformed JSON is retried on the next run because it is not added to the manifest.
-- The local command `python -m processing.aircraft_processor` still rebuilds `data/processed/aircraft.parquet` from `data/raw`. It does not write `current.json`.
+- Malformed JSON is retried on the next run because it is not added to the manifest. While `current.json` is absent, a malformed snapshot also blocks promotion.
+- A latitude or longitude outside the valid range blocks promotion. The collection box is not used as that check.
+- The local command `python -m processing.aircraft_processor` still rebuilds `data/processed/aircraft.parquet` from `data/raw`. It does not write `current.json` or `bootstrap.json`.
 - Anomaly models and thresholds are unchanged. Processing does not score rows.
+- Only the current committed version and the previous one are kept. `republish_existing_version` can point `current.json` at that previous version. It cannot restore the legacy file.
 
 ## Deployment
 
-Do not publish this function until the migration above has been reviewed. Nothing in this change deploys the Function App, changes Azure permissions, or writes blobs.
+This change does not deploy the Function App, change Azure permissions, schedules, or collection boundaries, or write blobs. The system-assigned identity on `func-skysafe-rrajimon` already has Storage Blob Data Contributor on `raw-aircraft` and `processed-aircraft`. That role covers `bootstrap.json`, `bootstrap/versions/`, `versions/`, `current.json`, and the lease. Do not add another role assignment.
 
-When a publish is approved:
+`PROCESSING_SCHEDULE` is already `0 10 * * * *`. Publishing the package starts the hourly timer. There is no separate enable switch.
 
-1. Leave `aircraft.parquet` in place.
-2. Keep `OPENSKY_SCHEDULE=0 */30 * * * *` and `PROCESSING_SCHEDULE=0 10 * * * *`.
-3. Set `AZURE_PROCESSED_CONTAINER=processed-aircraft` if it is not already set.
-4. Stage and publish from `azure_functions` with the existing package script. The staged processing package includes `incremental.py`.
-5. Watch the first runs. They should log how many snapshots were read and which version was committed. `current.json` appears only after a version is checked.
-6. Confirm the dashboard Azure source shows the versioned blob name and a row count that you have compared with the legacy file.
+When a publish is approved, stage and publish from `azure_functions`:
 
-The managed identity still needs Storage Blob Data Contributor on `processed-aircraft` before a cloud run can write versions, the pointer, or the lock. That role is not granted by this change.
+```powershell
+cd C:\Cursor-Git\SkySafe\azure_functions
+.\stage_package.ps1
+func azure functionapp publish func-skysafe-rrajimon --build remote
+```
+
+Confirm the legacy blob is unchanged and that `current.json` is still absent. After the first minute-10 run, `bootstrap.json` may exist. `current.json` should still be absent.
+
+```powershell
+az storage blob list --account-name stskysafedev --container-name processed-aircraft --auth-mode login --query "[].{name:name, bytes:properties.contentLength, modified:properties.lastModified}" -o table
+```
+
+`aircraft.parquet` should remain 1,413,734 bytes with last modified `2026-12-16T02:10:44Z` until some later, separate action rewrites it. This job does not rewrite it.
+
+Stream the processing log:
+
+```powershell
+az webapp log tail --resource-group rg-skysafe-dev --name func-skysafe-rrajimon
+```
+
+During catch-up the processing line says a bootstrap checkpoint was saved and gives the pending snapshot count. `current.json` is in place only after a line that says bootstrap validation passed and includes the observation count, snapshot count, earliest observation, and latest observation. Compare that observation count with the legacy 22,670 before using the new table for anomaly work. The counts can differ because positions from different snapshots are kept.
+
+### Rollback
+
+Stop the processing timer before removing a pointer. Otherwise the next hour starts again.
+
+```powershell
+az functionapp config appsettings set --resource-group rg-skysafe-dev --name func-skysafe-rrajimon --settings AzureWebJobs.process_aircraft_snapshots.Disabled=true
+```
+
+Wait until no processing invocation is running. The lease expires after 60 seconds. If `current.json` exists and the dashboard should return to the legacy table, delete only that pointer:
+
+```powershell
+az storage blob delete --account-name stskysafedev --container-name processed-aircraft --name current.json --auth-mode login
+az storage blob list --account-name stskysafedev --container-name processed-aircraft --auth-mode login --query "[].{name:name, bytes:properties.contentLength, modified:properties.lastModified}" -o table
+```
+
+Leave `aircraft.parquet` in place. Do not upload a replacement `current.json`. A pointer that exists but cannot be read does not fall back to the legacy file. Refresh the dashboard and confirm the resolved blob is `aircraft.parquet`.
+
+Leave the processing function disabled. Enabling it again, after promotion has already deleted `bootstrap.json`, starts a new bootstrap from an empty checkpoint. The dashboard reads `aircraft.parquet` until that new bootstrap validates and publishes. `bootstrap.json` itself is not read by the dashboard, so deleting it is only a way to discard catch-up progress.
+
+Code rollback is a second publish of the ingestion package that is running now. This app uses Recreate, so there is no deployment slot. `republish_existing_version` can point `current.json` at the previous incremental version only while that version's files still exist. It does not restore the legacy table.

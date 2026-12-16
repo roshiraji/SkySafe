@@ -79,9 +79,13 @@ class MemoryStore:
         self.held = False
         self.uploads = 0
         self.commits = 0
+        self.bootstrap_commits = 0
         self.downloads: list[str] = []
         self.fail_upload = False
         self.fail_pointer = False
+        self.fail_bootstrap = False
+        self.fail_bootstrap_delete = False
+        self.inject_existing_pointer = False
         self._etag_serial = 0
 
     def list_snapshot_names(self) -> list[str]:
@@ -122,23 +126,55 @@ class MemoryStore:
         self.blob_etags[name] = f"blob-etag-{self._etag_serial}"
 
     def commit_pointer(self, content: bytes, expected_etag: str | None) -> None:
-        if self.fail_pointer:
-            raise RuntimeError("pointer failed")
-        current = self.blob_etags.get("current.json")
+        if self.inject_existing_pointer:
+            self.blobs["current.json"] = b'{"schema": 1, "version_id": "kept", "parquet_blob": "versions/kept/aircraft.parquet", "manifest_blob": "versions/kept/manifest.json"}\n'
+            self.blob_etags["current.json"] = "injected"
+            self.inject_existing_pointer = False
+        self._commit_named(
+            "current.json",
+            content,
+            expected_etag,
+            self.fail_pointer,
+            "pointer failed",
+            "current.json",
+        )
+        self.commits += 1
+
+    def commit_bootstrap(self, content: bytes, expected_etag: str | None) -> None:
+        self._commit_named(
+            "bootstrap.json",
+            content,
+            expected_etag,
+            self.fail_bootstrap,
+            "bootstrap checkpoint failed",
+            "bootstrap.json",
+        )
+        self.bootstrap_commits += 1
+
+    def _commit_named(self, name, content, expected_etag, fail, fail_message, label) -> None:
+        if fail:
+            raise RuntimeError(fail_message)
+        current = self.blob_etags.get(name)
         if expected_etag is None:
             if current is not None:
                 from processed_store import PointerConflict
 
-                raise PointerConflict("current.json already exists.")
+                raise PointerConflict(f"{label} already exists.")
         elif current != expected_etag:
             from processed_store import PointerConflict
 
-            raise PointerConflict("current.json was updated by another run.")
+            raise PointerConflict(f"{label} was updated by another run.")
         self.uploads += 1
-        self.commits += 1
         self._etag_serial += 1
-        self.blobs["current.json"] = content
-        self.blob_etags["current.json"] = f"blob-etag-{self._etag_serial}"
+        self.blobs[name] = content
+        self.blob_etags[name] = f"blob-etag-{self._etag_serial}"
+
+    def delete_bootstrap_artifacts(self) -> None:
+        if self.fail_bootstrap_delete:
+            raise RuntimeError("bootstrap cleanup failed")
+        for name in [name for name in self.blobs if name == "bootstrap.json" or name.startswith("bootstrap/")]:
+            del self.blobs[name]
+            self.blob_etags.pop(name, None)
 
     def list_version_ids(self) -> list[str]:
         found = set()
@@ -173,6 +209,11 @@ class MemoryStore:
         if pointer is None:
             return self.legacy_parquet
         payload = json.loads(pointer)
+        return self.blobs[payload["parquet_blob"]]
+
+    @property
+    def bootstrap_parquet(self) -> bytes:
+        payload = json.loads(self.blobs["bootstrap.json"])
         return self.blobs[payload["parquet_blob"]]
 
 
@@ -265,10 +306,15 @@ def test_empty_and_malformed_snapshots_do_not_stop_valid_rows() -> None:
 
     result = run_scheduled_processing(store=store, max_snapshots=10, max_bytes=1_000_000)
 
-    assert result.status == "written"
+    assert result.status == "bootstrap"
     assert result.snapshots_read == 2
     assert result.snapshots_skipped == 2
     assert result.output_rows == 1
+    assert store.commits == 0
+    assert "current.json" not in store.blobs
+    frame = pd.read_parquet(io.BytesIO(store.bootstrap_parquet), engine="pyarrow")
+    assert set(frame["icao24"]) == {"abc123"}
+    assert store.legacy_parquet == OLD_PARQUET
 
 
 def test_missing_aircraft_fields_do_not_fail_the_job() -> None:
@@ -358,12 +404,14 @@ def test_snapshot_budget_publishes_a_prefix() -> None:
 
     result = run_scheduled_processing(store=store, max_snapshots=1, max_bytes=1_000_000)
 
-    assert result.status == "partial"
+    assert result.status == "bootstrap"
     assert result.snapshots_read == 1
     assert result.snapshots_pending == 1
     assert result.output_rows == 1
+    assert store.commits == 0
+    assert "current.json" not in store.blobs
     assert store.legacy_parquet == OLD_PARQUET
-    frame = pd.read_parquet(io.BytesIO(store.parquet), engine="pyarrow")
+    frame = pd.read_parquet(io.BytesIO(store.bootstrap_parquet), engine="pyarrow")
     assert list(frame["source_snapshot"]) == ["states_a.json"]
 
     finished = run_scheduled_processing(store=store, max_snapshots=1, max_bytes=1_000_000)
@@ -463,6 +511,7 @@ def test_staged_package_imports_processor_without_repository_src(tmp_path: Path)
     )
     vendor_src = ROOT / "azure_functions" / "vendor" / "src"
     assert (vendor_src / "processing" / "aircraft_processor.py").is_file()
+    assert (vendor_src / "processing" / "incremental.py").is_file()
     assert (vendor_src / "ingestion" / "opensky_client.py").is_file()
 
     script = (

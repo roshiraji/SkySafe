@@ -373,7 +373,7 @@ az storage blob list --account-name stskysafedev --container-name raw-aircraft -
 
 ## Azure Functions processing
 
-`process_aircraft_snapshots` is a second timer in the same Function App. It does not call OpenSky. It lists `states_*.json` in `raw-aircraft`, downloads snapshots that are new or whose ETag changed, and commits `versions/<version-id>/aircraft.parquet`, `versions/<version-id>/manifest.json`, and `current.json`. It does not replace the legacy `aircraft.parquet` blob. The local command `python -m processing.aircraft_processor` still reads `data/raw` and writes `data/processed/aircraft.parquet`.
+`process_aircraft_snapshots` is a second timer in the same Function App. It does not call OpenSky. It lists `states_*.json` in `raw-aircraft` and downloads snapshots that are new or whose ETag changed. Until the raw archive has been fully reconciled and validated, progress is stored in `bootstrap.json` and `current.json` is not created. The dashboard keeps reading the legacy `aircraft.parquet` blob during that catch-up. After promotion, the job commits `versions/<version-id>/aircraft.parquet`, `versions/<version-id>/manifest.json`, and `current.json`. It does not replace `aircraft.parquet`. The local command `python -m processing.aircraft_processor` still reads `data/raw` and writes `data/processed/aircraft.parquet`.
 
 The full design, manifest, migration, and benchmark are in `docs/incremental_processing.md`. Per-run limits replace the old whole-archive cap of 2,000 snapshots and 64 MiB. Defaults are 200 snapshots, 8 MiB of raw JSON, a 64 MiB Parquet file, 250,000 rows, and 480 seconds. A run that cannot acquire the lease, or that fails before the pointer update, leaves the previous committed dataset readable. The lease is still `aircraft.processing.lock` for 60 seconds, renewed while snapshots are read. `host.json` still allows a function to run for up to 10 minutes.
 
@@ -428,13 +428,13 @@ The managed identity already has **Storage Blob Data Contributor** on `raw-aircr
 az storage blob list --account-name stskysafedev --container-name processed-aircraft --auth-mode login --query "[].{name:name, modified:properties.lastModified}" -o table
 ```
 
-A successful run logs how many snapshots were read, how many malformed snapshots were skipped, how many rows were written, and which version was committed. `aircraft.parquet` remains the legacy blob. The committed name is `current.json`.
+A bootstrap run logs the checkpoint id and how many snapshots remain pending. `current.json` is absent during that catch-up, and `aircraft.parquet` remains the legacy blob. A promotion log says bootstrap validation passed. After that, the committed name is `current.json`.
 
 ### Known limitations
 
 Ingestion every 30 minutes does not produce the one-minute history the vertical-rate calculation expects. `calculated_vertical_rate_fpm` is present only when two positions for the same aircraft are more than 0 seconds apart and at most 60 seconds apart. Consecutive cloud snapshots are normally 30 minutes apart, so that column is usually empty. `altitude_change_ft` and `speed_change_knots` are still the difference between the two saved points. That difference is not a continuous flight. The anomaly models do not turn that gap into a vertical rate. The dashboard still splits history charts at gaps longer than 30 minutes.
 
-Incremental processing still reads and rewrites the consolidated Parquet file. It is not a partitioned data lake. Two runs cannot write at once. A run that fails before updating `current.json` leaves the previous version in place. The current version and the one before it are retained. Details, rollback, and the local benchmark are in `docs/incremental_processing.md`. Do not deploy this function until that migration has been reviewed.
+Incremental processing still reads and rewrites the consolidated Parquet file. It is not a partitioned data lake. Two runs cannot write at once. During bootstrap, a failed run leaves `aircraft.parquet` readable because `current.json` is not created. After promotion, a run that fails before updating `current.json` leaves the previous version in place. The current version and the one before it are retained. Details, the catch-up duration, monitoring, and rollback commands are in `docs/incremental_processing.md`.
 
 ## Hybrid anomaly detection
 

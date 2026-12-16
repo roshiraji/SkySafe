@@ -1,7 +1,8 @@
 """Train the local Isolation Forest artifacts and write the evaluation report.
 
 Azure access reads the committed dataset pointer when current.json exists,
-and otherwise reads the legacy aircraft.parquet blob. This command does not upload
+and otherwise reads the legacy aircraft.parquet blob. It does not read
+bootstrap.json. This command does not upload
 blobs, call OpenSky, or start a model from the Streamlit dashboard.
 
 From the project root:

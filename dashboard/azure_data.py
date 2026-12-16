@@ -81,9 +81,10 @@ def download_committed_dataset(
 ) -> tuple[bytes, datetime, str]:
     """Resolve ``current.json`` and return Parquet bytes, modified time, and blob name.
 
-    A missing pointer reads the legacy ``aircraft.parquet`` blob. A pointer that
-    exists but cannot be parsed, or a version blob that cannot be read, raises
-    ``AzureDataError`` and does not read the legacy blob.
+    A missing pointer reads the legacy ``aircraft.parquet`` blob. ``bootstrap.json``
+    is not a pointer and is not read. A pointer that exists but cannot be parsed,
+    or a version blob that cannot be read, raises ``AzureDataError`` and does not
+    read the legacy blob.
     """
 
     account, container = storage_settings()

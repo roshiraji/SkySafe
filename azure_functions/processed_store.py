@@ -48,6 +48,8 @@ class ProcessedDatasetStore:
     OUTPUT_BLOB = "aircraft.parquet"
     LOCK_BLOB = "aircraft.processing.lock"
     POINTER_BLOB = "current.json"
+    BOOTSTRAP_BLOB = "bootstrap.json"
+    BOOTSTRAP_PREFIX = "bootstrap/"
 
     def __init__(
         self,
@@ -176,9 +178,33 @@ class ProcessedDatasetStore:
         previous pointer in place.
         """
 
+        self._commit_blob(self.POINTER_BLOB, content, expected_etag, "current.json")
+
+    def commit_bootstrap(self, content: bytes, expected_etag: str | None) -> None:
+        """Record bootstrap progress. This does not create ``current.json``."""
+
+        self._commit_blob(self.BOOTSTRAP_BLOB, content, expected_etag, "bootstrap.json")
+
+    def delete_bootstrap_artifacts(self) -> None:
+        """Remove the bootstrap checkpoint and its version files.
+
+        ``aircraft.parquet`` and blobs under ``versions/`` are not addressed.
+        Call this only after ``current.json`` names a validated dataset.
+        """
+
+        container = self._service.get_container_client(self.processed_container)
+        blob = container.get_blob_client(self.BOOTSTRAP_BLOB)
+        try:
+            blob.delete_blob()
+        except ResourceNotFoundError:
+            pass
+        for item in container.list_blobs(name_starts_with=self.BOOTSTRAP_PREFIX):
+            container.delete_blob(item.name)
+
+    def _commit_blob(self, blob_name: str, content: bytes, expected_etag: str | None, label: str) -> None:
         blob = self._service.get_blob_client(
             container=self.processed_container,
-            blob=self.POINTER_BLOB,
+            blob=blob_name,
         )
         settings = ContentSettings(content_type="application/json")
         try:
@@ -193,10 +219,10 @@ class ProcessedDatasetStore:
                     match_condition=MatchConditions.IfNotModified,
                 )
         except ResourceExistsError as exc:
-            raise PointerConflict("current.json already exists.") from exc
+            raise PointerConflict(f"{label} already exists.") from exc
         except HttpResponseError as exc:
             if getattr(exc, "status_code", None) in {409, 412}:
-                raise PointerConflict("current.json was updated by another run.") from exc
+                raise PointerConflict(f"{label} was updated by another run.") from exc
             raise
 
     def list_version_ids(self) -> list[str]:
